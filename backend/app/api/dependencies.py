@@ -16,6 +16,11 @@ from app.core.security import SupabaseJWTVerifier
 from app.core.supabase import StorageBackend, SupabaseStorageService, build_service_role_client
 from app.models.domain import AuthenticatedClaims, UserProfile, UserRole
 from app.repositories.audit_logs import SupabaseAuditLogRepository
+from app.repositories.chunks import SupabaseDocumentChunkRepository
+from app.repositories.conversations import (
+    SupabaseConversationRepository,
+    SupabaseMessageRepository,
+)
 from app.repositories.documents import SupabaseDocumentRepository
 from app.repositories.ingestion_jobs import SupabaseIngestionJobRepository
 from app.repositories.permissions import SupabaseDocumentPermissionRepository
@@ -23,6 +28,9 @@ from app.repositories.profiles import ProfileRepositoryProtocol, SupabaseProfile
 from app.services.admin import AdminService
 from app.services.audit import AuditService
 from app.services.documents import DocumentService
+from app.services.embeddings import EmbeddingServiceProtocol, VoyageEmbeddingService
+from app.services.llm import LLMProviderProtocol, build_llm_provider
+from app.services.rag import RagService
 
 logger = logging.getLogger(__name__)
 _bearer_scheme = HTTPBearer(auto_error=False)
@@ -148,6 +156,41 @@ def get_admin_service(
 ) -> AdminService:
     """Provide AdminService with injected profile repository and audit service."""
     return AdminService(profiles_repo=profiles_repo, audit=audit)
+
+
+def get_embedding_service(
+    settings: Settings = Depends(get_app_settings),
+) -> EmbeddingServiceProtocol:
+    """Provide hosted Voyage AI embedding service."""
+    return VoyageEmbeddingService(settings)
+
+
+def get_llm_provider(
+    settings: Settings = Depends(get_app_settings),
+) -> LLMProviderProtocol:
+    """Provide configured hosted LLM provider abstraction."""
+    return build_llm_provider(settings)
+
+
+def get_rag_service(
+    settings: Settings = Depends(get_app_settings),
+    client: Client = Depends(get_service_client),
+    embedding_service: EmbeddingServiceProtocol = Depends(get_embedding_service),
+    llm_provider: LLMProviderProtocol = Depends(get_llm_provider),
+    audit: AuditService = Depends(get_audit_service),
+) -> RagService:
+    """Provide permission-filtered RagService with injected repositories and AI providers."""
+    return RagService(
+        settings=settings,
+        documents_repo=SupabaseDocumentRepository(client),
+        permissions_repo=SupabaseDocumentPermissionRepository(client),
+        chunks_repo=SupabaseDocumentChunkRepository(client),
+        conversations_repo=SupabaseConversationRepository(client),
+        messages_repo=SupabaseMessageRepository(client),
+        embedding_service=embedding_service,
+        llm_provider=llm_provider,
+        audit=audit,
+    )
 
 
 def get_current_claims(

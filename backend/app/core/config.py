@@ -85,6 +85,33 @@ class Settings(BaseSettings):
     INGESTION_STALE_PROCESSING_SECONDS: int = Field(default=600, ge=60, le=86400)
     INGESTION_POLL_INTERVAL_SECONDS: float = Field(default=5.0, ge=0.5, le=300.0)
 
+    # Phase 3: Hosted embedding provider (Voyage AI voyage-4-large, 1024-dim)
+    VOYAGE_API_KEY: SecretStr | None = Field(default=None, repr=False)
+    VOYAGE_API_BASE_URL: str = Field(default="https://api.voyageai.com/v1", min_length=1)
+    VOYAGE_EMBEDDING_MODEL: str = Field(default="voyage-4-large", min_length=1)
+    VOYAGE_EMBEDDING_DIMENSION: int = Field(default=1024, ge=128, le=2048)
+    VOYAGE_EMBEDDING_BATCH_SIZE: int = Field(default=64, ge=1, le=128)
+    VOYAGE_TIMEOUT_SECONDS: float = Field(default=30.0, ge=1.0, le=120.0)
+    VOYAGE_MAX_RETRIES: int = Field(default=2, ge=0, le=5)
+    VOYAGE_RETRY_BASE_SECONDS: float = Field(default=1.0, ge=0.1, le=30.0)
+
+    # Phase 3: Hosted LLM provider abstraction (provider/model not selected yet)
+    LLM_PROVIDER: Literal["unconfigured", "openai_compatible"] = "unconfigured"
+    LLM_API_KEY: SecretStr | None = Field(default=None, repr=False)
+    LLM_BASE_URL: str = Field(default="https://api.openai.com/v1", min_length=1)
+    LLM_MODEL: str | None = None
+    LLM_TIMEOUT_SECONDS: float = Field(default=30.0, ge=1.0, le=120.0)
+    LLM_MAX_RETRIES: int = Field(default=1, ge=0, le=5)
+    LLM_RETRY_BASE_SECONDS: float = Field(default=1.0, ge=0.1, le=30.0)
+    LLM_TEMPERATURE: float = Field(default=0.0, ge=0.0, le=1.0)
+    LLM_MAX_OUTPUT_TOKENS: int = Field(default=700, ge=64, le=4096)
+
+    # Phase 3: Permission-filtered RAG retrieval defaults
+    RAG_TOP_K: int = Field(default=6, ge=1, le=20)
+    RAG_MIN_SIMILARITY: float = Field(default=0.25, ge=0.0, le=1.0)
+    RAG_MAX_CONTEXT_CHARS: int = Field(default=12000, ge=1000, le=50000)
+    RAG_HISTORY_MESSAGES: int = Field(default=6, ge=0, le=20)
+
     @field_validator("CORS_ORIGINS", mode="before")
     @classmethod
     def parse_cors_origins(cls, value: object) -> list[str]:
@@ -129,10 +156,29 @@ class Settings(BaseSettings):
             raise ValueError("SUPABASE_URL must be a URL string.")
         return _validate_http_url(normalized.strip(), "SUPABASE_URL", allow_path=False)
 
+    @field_validator("VOYAGE_API_BASE_URL", "LLM_BASE_URL", mode="before")
+    @classmethod
+    def validate_provider_base_url(cls, value: object, info) -> str:
+        """Validate hosted AI provider base URLs allow http(s) with optional base path."""
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"{info.field_name} must be a non-empty HTTP(S) URL.")
+        return _validate_http_url(value.strip(), info.field_name, allow_path=True)
+
+    @field_validator("LLM_MODEL", mode="before")
+    @classmethod
+    def normalize_llm_model(cls, value: object) -> str | None:
+        """Treat empty LLM_MODEL strings as None."""
+        normalized = _empty_to_none(value)
+        if normalized is None:
+            return None
+        return str(normalized).strip()
+
     @field_validator(
         "SUPABASE_ANON_KEY",
         "SUPABASE_SERVICE_ROLE_KEY",
         "SUPABASE_JWT_SECRET",
+        "VOYAGE_API_KEY",
+        "LLM_API_KEY",
         mode="before",
     )
     @classmethod
@@ -144,6 +190,8 @@ class Settings(BaseSettings):
         "SUPABASE_ANON_KEY",
         "SUPABASE_SERVICE_ROLE_KEY",
         "SUPABASE_JWT_SECRET",
+        "VOYAGE_API_KEY",
+        "LLM_API_KEY",
         mode="after",
     )
     @classmethod

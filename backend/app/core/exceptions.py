@@ -69,3 +69,17 @@ class ServiceConfigurationError(AppError):
 
     status_code = 503
     detail = "Backend service is not configured."
+
+
+class EmbeddingError(AppError):
+    """Raised when hosted embedding generation or vector validation fails."""
+
+    status_code = 502
+    detail = "Embedding generation failed."
+
+
+class LLMProviderError(AppError):
+    """Raised when hosted LLM completion fails or returns invalid output."""
+
+    status_code = 502
+    detail = "LLM response generation failed."

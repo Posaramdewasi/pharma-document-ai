@@ -2,12 +2,13 @@
 
 This directory contains PostgreSQL / Supabase SQL migrations for `pharma-document-ai`.
 
-> **Status:** Design & static-review complete (`001_initial_schema.sql`, `002_finalize_embedding_dimension.sql`, `003_atomic_ingestion_and_retry_rpcs.sql`). None of the migrations have been executed against a database yet; run live RLS, extension, RPC, and index verification in staging before production deployment.
+> **Status:** `001`, `002`, and `003` have been executed and verified on staging. `004_embedding_rpc_and_vector_search.sql` is pending staging execution.
 
 ### Migration Order
 1. `001_initial_schema.sql` — Creates `extensions`, core tables, triggers, indexes, privileges, and RLS policies with `public.document_chunks.embedding` untyped (`extensions.vector`).
 2. `002_finalize_embedding_dimension.sql` — Validates preconditions (`vector` in `extensions`, pgvector `>= 0.5.0`, no non-`1024`-dim non-null vectors), alters `document_chunks.embedding` to `extensions.vector(1024)`, adds `embedding_model` provenance tracking, and creates the cosine HNSW index `idx_document_chunks_embedding_hnsw`.
 3. `003_atomic_ingestion_and_retry_rpcs.sql` — Adds `service_role`-only `SECURITY INVOKER` atomic RPCs (`retry_failed_document_ingestion`, `replace_document_chunks`, `append_document_chunks`) to prevent partial chunk writes or stuck `pending` retry states.
+4. `004_embedding_rpc_and_vector_search.sql` — Upgrades `replace_document_chunks` and `append_document_chunks` to require non-null, non-zero `extensions.vector(1024)` + `embedding_model` provenance (preventing un-upgraded Phase 2 workers from inserting unembedded chunks) and reject archived documents, adds trigger `trg_documents_require_embedded_chunks_for_ready` so no document can become `ready` without fully embedded chunks, and adds `match_document_chunks` (`service_role`-only cosine search enforcing 1024-dim non-zero query vectors, `status = 'ready'`, authorization before ranking, and `hnsw.iterative_scan = strict_order`).
 
 ---
 
@@ -205,7 +206,7 @@ Because FastAPI uses `SUPABASE_SERVICE_ROLE_KEY` (which bypasses RLS), every ret
 
 1. Complete the **Pre-Migration Backup Procedure** (Section 7) before running any migration.
 2. Verify `pgcrypto` and `vector` extension placement (`SELECT extname, extnamespace::regnamespace, extversion FROM pg_extension WHERE extname IN ('pgcrypto', 'vector');`).
-3. Run `001_initial_schema.sql`, then `002_finalize_embedding_dimension.sql`, then `003_atomic_ingestion_and_retry_rpcs.sql` against **staging** first. Each migration file must execute as a **single PostgreSQL transaction** using a fail-fast runner such as `psql -v ON_ERROR_STOP=1` (or an equivalent runner that preserves the file's explicit `BEGIN; ... COMMIT;` boundaries). **Do not** use statement-splitting or autocommit runners that strip or ignore `BEGIN`/`COMMIT` boundaries, as doing so breaks atomicity and causes `SET LOCAL` / `LOCK TABLE` in `002` to misbehave or fail. Note: if rebuilding the HNSW index on a large populated production table in a future migration, use `CREATE INDEX CONCURRENTLY` outside a transaction block.
+3. Run `001_initial_schema.sql`, then `002_finalize_embedding_dimension.sql`, then `003_atomic_ingestion_and_retry_rpcs.sql`, then `004_embedding_rpc_and_vector_search.sql` against **staging** first. Each migration file must execute as a **single PostgreSQL transaction** using a fail-fast runner such as `psql -v ON_ERROR_STOP=1` (or an equivalent runner that preserves the file's explicit `BEGIN; ... COMMIT;` boundaries). **Do not** use statement-splitting or autocommit runners that strip or ignore `BEGIN`/`COMMIT` boundaries, as doing so breaks atomicity and causes `SET LOCAL` / `LOCK TABLE` in `002` to misbehave or fail. Note: if rebuilding the HNSW index on a large populated production table in a future migration, use `CREATE INDEX CONCURRENTLY` outside a transaction block.
 4. Execute **live database verification** in staging (static review alone does not prove runtime behavior):
    - Confirm all 8 tables, constraints (including `chk_document_chunks_embedding_model_sync`), triggers, and indexes (including `idx_document_chunks_embedding_hnsw`) exist.
    - Confirm `document_chunks.embedding` is `extensions.vector(1024)` and `pg_tables.rowsecurity = true` for all 8 tables.

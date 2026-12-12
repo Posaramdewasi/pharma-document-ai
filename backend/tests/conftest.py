@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import datetime, timezone
 from uuid import UUID, uuid4
 
@@ -9,17 +10,23 @@ from app.core.config import Settings
 from app.core.exceptions import AppError, ConflictError, NotFoundError
 from app.models.domain import (
     AuditLogEntry,
+    ConversationRecord,
     DocumentChunkRecord,
     DocumentPermissionRecord,
     DocumentRecord,
     DocumentStatus,
     IngestionJobRecord,
     IngestionJobStatus,
+    MessageRecord,
+    MessageRole,
     PermissionLevel,
     PreparedChunk,
+    RetrievedChunk,
     UserProfile,
     UserRole,
 )
+from app.services.embeddings import cosine_similarity
+from app.services.llm import LLMGenerationResult
 
 
 class InMemoryStorage:
@@ -257,9 +264,16 @@ class InMemoryPermissionRepo:
 class InMemoryChunkRepo:
     """In-memory fake implementing DocumentChunkRepositoryProtocol."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        documents_repo: InMemoryDocumentRepo | None = None,
+        permissions_repo: InMemoryPermissionRepo | None = None,
+    ) -> None:
         self.items: dict[UUID, list[DocumentChunkRecord]] = {}
         self.fail_on_insert: bool = False
+        self._documents_repo = documents_repo
+        self._permissions_repo = permissions_repo
 
     def replace_for_document(
         self, document_id: UUID, chunks: list[PreparedChunk], *, batch_size: int = 500
@@ -278,8 +292,9 @@ class InMemoryChunkRepo:
                 section=c.section,
                 paragraph_start=c.paragraph_start,
                 paragraph_end=c.paragraph_end,
-                embedding_model=None,
+                embedding_model=c.embedding_model,
                 created_at=now,
+                embedding=c.embedding,
             )
             for c in chunks
         ]
@@ -288,6 +303,249 @@ class InMemoryChunkRepo:
 
     def list_for_document(self, document_id: UUID) -> list[DocumentChunkRecord]:
         return list(self.items.get(document_id, []))
+
+    def match_authorized(
+        self,
+        *,
+        caller_id: UUID,
+        caller_role: UserRole,
+        query_embedding: Sequence[float],
+        limit: int = 6,
+        min_similarity: float = 0.0,
+        document_ids: list[UUID] | None = None,
+    ) -> list[RetrievedChunk]:
+        if self._documents_repo is None:
+            return []
+
+        shared_ids = (
+            set(self._permissions_repo.list_shared_document_ids_for_user(caller_id))
+            if self._permissions_repo is not None
+            else set()
+        )
+        allowed_filter = set(document_ids) if document_ids else None
+        hits: list[RetrievedChunk] = []
+
+        for doc_id, chunk_list in self.items.items():
+            if allowed_filter is not None and doc_id not in allowed_filter:
+                continue
+            doc = self._documents_repo.get_by_id(doc_id)
+            if doc is None or doc.status != DocumentStatus.READY:
+                continue
+            if (
+                caller_role != UserRole.ADMIN
+                and doc.owner_id != caller_id
+                and doc.id not in shared_ids
+            ):
+                continue
+
+            for chunk in chunk_list:
+                if chunk.embedding is None or chunk.embedding_model is None:
+                    continue
+                sim = cosine_similarity(chunk.embedding, query_embedding)
+                if sim < min_similarity:
+                    continue
+                hits.append(
+                    RetrievedChunk(
+                        chunk_id=chunk.id,
+                        document_id=doc.id,
+                        document_title=doc.title,
+                        original_filename=doc.original_filename,
+                        mime_type=doc.mime_type,
+                        chunk_index=chunk.chunk_index,
+                        chunk_text=chunk.chunk_text,
+                        similarity=sim,
+                        page_number=chunk.page_number,
+                        section=chunk.section,
+                        paragraph_start=chunk.paragraph_start,
+                        paragraph_end=chunk.paragraph_end,
+                        embedding_model=chunk.embedding_model,
+                    )
+                )
+
+        hits.sort(key=lambda h: h.similarity, reverse=True)
+        return hits[:limit]
+
+
+class InMemoryConversationRepo:
+    """In-memory fake implementing ConversationRepositoryProtocol."""
+
+    def __init__(self) -> None:
+        self.items: dict[UUID, ConversationRecord] = {}
+
+    def create(self, *, user_id: UUID, title: str) -> ConversationRecord:
+        now = datetime.now(timezone.utc)
+        rec = ConversationRecord(
+            id=uuid4(),
+            user_id=user_id,
+            title=title,
+            created_at=now,
+            updated_at=now,
+        )
+        self.items[rec.id] = rec
+        return rec
+
+    def get_by_id(self, conversation_id: UUID) -> ConversationRecord | None:
+        return self.items.get(conversation_id)
+
+    def list_for_user(self, user_id: UUID) -> list[ConversationRecord]:
+        convs = [c for c in self.items.values() if c.user_id == user_id]
+        convs.sort(key=lambda c: c.updated_at, reverse=True)
+        return convs
+
+    def touch(self, conversation_id: UUID) -> None:
+        existing = self.items.get(conversation_id)
+        if existing is not None:
+            self.items[conversation_id] = ConversationRecord(
+                id=existing.id,
+                user_id=existing.user_id,
+                title=existing.title,
+                created_at=existing.created_at,
+                updated_at=datetime.now(timezone.utc),
+            )
+
+    def delete_by_id(self, conversation_id: UUID) -> None:
+        if conversation_id not in self.items:
+            raise NotFoundError("Conversation was not found.")
+        del self.items[conversation_id]
+
+
+class InMemoryMessageRepo:
+    """In-memory fake implementing MessageRepositoryProtocol."""
+
+    def __init__(self) -> None:
+        self.items: list[MessageRecord] = []
+
+    def create(
+        self, *, conversation_id: UUID, role: MessageRole, content: str
+    ) -> MessageRecord:
+        rec = MessageRecord(
+            id=uuid4(),
+            conversation_id=conversation_id,
+            role=role,
+            content=content,
+            created_at=datetime.now(timezone.utc),
+        )
+        self.items.append(rec)
+        return rec
+
+    def list_for_conversation(
+        self, conversation_id: UUID, *, limit: int | None = None
+    ) -> list[MessageRecord]:
+        msgs = [m for m in self.items if m.conversation_id == conversation_id]
+        msgs.sort(key=lambda m: m.created_at)
+        if limit is not None and limit >= 0:
+            return msgs[-limit:] if limit > 0 else []
+        return msgs
+
+
+def unit_vector_1024(hot_index: int = 0, *, weight: float = 1.0) -> tuple[float, ...]:
+    """Build a deterministic 1024-dimensional unit/basis vector for unit tests."""
+    vec = [0.0] * 1024
+    vec[hot_index % 1024] = weight
+    return tuple(vec)
+
+
+class FakeEmbeddingService:
+    """Deterministic local embedding fake for unit tests (zero external API calls)."""
+
+    def __init__(
+        self,
+        *,
+        model: str = "voyage-4-large",
+        dimension: int = 1024,
+        fail_with: Exception | None = None,
+    ) -> None:
+        self._model = model
+        self._dimension = dimension
+        self.fail_with = fail_with
+        self.document_calls: list[list[str]] = []
+        self.query_calls: list[str] = []
+
+    @property
+    def model_name(self) -> str:
+        return self._model
+
+    @property
+    def dimension(self) -> int:
+        return self._dimension
+
+    def _vector_for_text(self, text: str) -> tuple[float, ...]:
+        lowered = text.lower()
+        if "particulate" in lowered or "usp <788>" in lowered or "usp 788" in lowered:
+            idx = 1
+        elif "stability" in lowered or "ich q1a" in lowered:
+            idx = 2
+        elif "sterility" in lowered or "usp <71>" in lowered:
+            idx = 3
+        else:
+            idx = (sum(ord(ch) for ch in lowered) % (self._dimension - 10)) + 10
+        vec = [0.0] * self._dimension
+        vec[idx] = 1.0
+        return tuple(vec)
+
+    def embed_documents(self, texts: Sequence[str]) -> list[tuple[float, ...]]:
+        self.document_calls.append(list(texts))
+        if self.fail_with is not None:
+            raise self.fail_with
+        return [self._vector_for_text(t) for t in texts]
+
+    def embed_query(self, query: str) -> tuple[float, ...]:
+        self.query_calls.append(query)
+        if self.fail_with is not None:
+            raise self.fail_with
+        return self._vector_for_text(query)
+
+
+class FakeLLMProvider:
+    """Deterministic local LLM provider fake recording grounded prompts."""
+
+    def __init__(
+        self,
+        *,
+        answer: str = "USP <788> acceptance criteria apply [1].",
+        fail_with: Exception | None = None,
+        provider: str = "mock-llm",
+        model: str = "mock-model-1",
+    ) -> None:
+        self.answer = answer
+        self.fail_with = fail_with
+        self._provider = provider
+        self._model = model
+        self.calls: list[dict[str, object]] = []
+
+    @property
+    def provider_name(self) -> str:
+        return self._provider
+
+    @property
+    def model_name(self) -> str:
+        return self._model
+
+    def generate(
+        self,
+        *,
+        system_prompt: str,
+        messages: Sequence[dict[str, str]],
+        max_tokens: int,
+        temperature: float,
+    ) -> LLMGenerationResult:
+        self.calls.append(
+            {
+                "system_prompt": system_prompt,
+                "messages": list(messages),
+                "max_tokens": max_tokens,
+                "temperature": temperature,
+            }
+        )
+        if self.fail_with is not None:
+            raise self.fail_with
+        return LLMGenerationResult(
+            answer=self.answer,
+            provider=self._provider,
+            model=self._model,
+            prompt_tokens=120,
+            completion_tokens=24,
+        )
 
 
 class InMemoryJobRepo:
@@ -476,4 +734,10 @@ def make_test_settings() -> Settings:
         INGESTION_MAX_ATTEMPTS=3,
         INGESTION_BASE_RETRY_SECONDS=30,
         INGESTION_STALE_PROCESSING_SECONDS=600,
+        VOYAGE_API_KEY="test_voyage_api_key_only",
+        VOYAGE_EMBEDDING_MODEL="voyage-4-large",
+        VOYAGE_EMBEDDING_DIMENSION=1024,
+        VOYAGE_RETRY_BASE_SECONDS=0.1,
+        RAG_TOP_K=6,
+        RAG_MIN_SIMILARITY=0.25,
     )

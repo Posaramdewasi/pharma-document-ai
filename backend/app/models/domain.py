@@ -115,7 +115,7 @@ class DocumentPermissionRecord:
 
 @dataclass(frozen=True, slots=True)
 class PreparedChunk:
-    """Extracted and normalized chunk prepared for Phase 2 persistence (no embedding yet)."""
+    """Extracted, normalized chunk prepared for persistence (with optional embedding)."""
 
     chunk_index: int
     chunk_text: str
@@ -123,11 +123,13 @@ class PreparedChunk:
     section: str | None = None
     paragraph_start: int | None = None
     paragraph_end: int | None = None
+    embedding: tuple[float, ...] | None = None
+    embedding_model: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class DocumentChunkRecord:
-    """Row representation for public.document_chunks (embeddings remain None in Phase 2)."""
+    """Row representation for public.document_chunks."""
 
     id: UUID
     document_id: UUID
@@ -139,6 +141,75 @@ class DocumentChunkRecord:
     paragraph_end: int | None = None
     embedding_model: str | None = None
     created_at: datetime | None = None
+    embedding: tuple[float, ...] | None = None
+
+
+class MessageRole(str, Enum):
+    """Allowed speaker roles in public.messages."""
+
+    USER = "user"
+    ASSISTANT = "assistant"
+    SYSTEM = "system"
+
+
+@dataclass(frozen=True, slots=True)
+class ConversationRecord:
+    """Row representation for public.conversations."""
+
+    id: UUID
+    user_id: UUID
+    title: str
+    created_at: datetime
+    updated_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class MessageRecord:
+    """Row representation for public.messages."""
+
+    id: UUID
+    conversation_id: UUID
+    role: MessageRole
+    content: str
+    created_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class RetrievedChunk:
+    """Authorized semantic search hit returned by vector similarity retrieval."""
+
+    chunk_id: UUID
+    document_id: UUID
+    document_title: str
+    original_filename: str
+    mime_type: str
+    chunk_index: int
+    chunk_text: str
+    similarity: float
+    page_number: int | None = None
+    section: str | None = None
+    paragraph_start: int | None = None
+    paragraph_end: int | None = None
+    embedding_model: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class CitationReference:
+    """Verified source citation grounded in an actual retrieved chunk."""
+
+    citation_number: int
+    chunk_id: UUID
+    document_id: UUID
+    document_title: str
+    original_filename: str
+    mime_type: str
+    chunk_index: int
+    similarity: float
+    excerpt: str
+    page_number: int | None = None
+    section: str | None = None
+    paragraph_start: int | None = None
+    paragraph_end: int | None = None
 
 
 @dataclass(frozen=True, slots=True)

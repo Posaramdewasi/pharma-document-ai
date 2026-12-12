@@ -2,22 +2,23 @@
 
 Uses `public.ingestion_jobs` as the job queue (no Redis required for MVP):
 - Concurrency-safe optimistic job claiming (`try_claim_job`)
-- Bounded exponential retries for transient failures
-- Immediate permanent failure for malformed/empty/scanned documents
+- Bounded exponential retries for transient storage/embedding/DB failures
+- Immediate permanent failure for malformed/empty/scanned documents or missing config
 - Stale `processing` lease recovery for interrupted workers
-- No Phase 3 embeddings or vector search
+- Generates 1024-dim Voyage AI chunk embeddings and persists `embedding_model`
 """
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import logging
 import threading
 
 from app.core.config import Settings, get_settings
-from app.core.exceptions import ExtractionError
+from app.core.exceptions import EmbeddingError, ExtractionError, ServiceConfigurationError
 from app.core.supabase import StorageBackend, SupabaseStorageService, build_service_role_client
-from app.models.domain import DocumentStatus, IngestionJobRecord, IngestionJobStatus
+from app.models.domain import DocumentStatus, IngestionJobRecord, IngestionJobStatus, PreparedChunk
 from app.repositories.audit_logs import SupabaseAuditLogRepository
 from app.repositories.chunks import DocumentChunkRepositoryProtocol, SupabaseDocumentChunkRepository
 from app.repositories.documents import DocumentRepositoryProtocol, SupabaseDocumentRepository
@@ -26,6 +27,11 @@ from app.repositories.ingestion_jobs import (
     SupabaseIngestionJobRepository,
 )
 from app.services.audit import AuditService
+from app.services.embeddings import (
+    EmbeddingServiceProtocol,
+    VoyageEmbeddingService,
+    validate_embedding_vector,
+)
 from app.services.extraction import extract_and_chunk_document
 
 logger = logging.getLogger(__name__)
@@ -33,7 +39,7 @@ logger = logging.getLogger(__name__)
 
 def _sanitize_error_message(exc: Exception) -> str:
     """Return a concise, safe error message without sensitive payloads."""
-    if isinstance(exc, ExtractionError):
+    if isinstance(exc, (ExtractionError, EmbeddingError, ServiceConfigurationError)):
         return exc.detail[:500]
     return f"Ingestion error ({type(exc).__name__})."
 
@@ -50,6 +56,7 @@ class IngestionWorker:
         jobs_repo: IngestionJobRepositoryProtocol,
         storage: StorageBackend,
         audit: AuditService,
+        embedding_service: EmbeddingServiceProtocol | None = None,
     ) -> None:
         self._settings = settings
         self._documents = documents_repo
@@ -57,6 +64,7 @@ class IngestionWorker:
         self._jobs = jobs_repo
         self._storage = storage
         self._audit = audit
+        self._embeddings = embedding_service
 
     def _compute_retry_time(self, attempts: int, now: datetime) -> datetime:
         base = self._settings.INGESTION_BASE_RETRY_SECONDS
@@ -160,13 +168,43 @@ class IngestionWorker:
                 docx_max_entries=self._settings.DOCX_MAX_ARCHIVE_ENTRIES,
             )
 
+            pre_embed_doc = self._documents.get_by_id(doc.id)
+            if pre_embed_doc is None or pre_embed_doc.status == DocumentStatus.ARCHIVED:
+                return self._jobs.mark_cancelled(job.id)
+
+            if self._embeddings is None:
+                raise ServiceConfigurationError(
+                    "Embedding service is not configured for ingestion."
+                )
+
+            vectors = self._embeddings.embed_documents(
+                [chunk.chunk_text for chunk in prepared_chunks]
+            )
+            if len(vectors) != len(prepared_chunks):
+                raise EmbeddingError(
+                    f"Embedding count mismatch: expected {len(prepared_chunks)}, got {len(vectors)}."
+                )
+            expected_dim = self._embeddings.dimension
+            model_name = self._embeddings.model_name
+            if not model_name or not model_name.strip():
+                raise ServiceConfigurationError("Embedding model name must not be blank.")
+
+            embedded_chunks: list[PreparedChunk] = [
+                replace(
+                    chunk,
+                    embedding=validate_embedding_vector(vector, expected_dim),
+                    embedding_model=model_name,
+                )
+                for chunk, vector in zip(prepared_chunks, vectors)
+            ]
+
             pre_write_doc = self._documents.get_by_id(doc.id)
             if pre_write_doc is None or pre_write_doc.status == DocumentStatus.ARCHIVED:
                 return self._jobs.mark_cancelled(job.id)
 
             self._chunks.replace_for_document(
                 doc.id,
-                prepared_chunks,
+                embedded_chunks,
                 batch_size=self._settings.CHUNK_INSERT_BATCH_SIZE,
             )
 
@@ -184,13 +222,14 @@ class IngestionWorker:
                 metadata={
                     "old_status": DocumentStatus.PROCESSING.value,
                     "new_status": DocumentStatus.READY.value,
-                    "chunk_count": len(prepared_chunks),
+                    "chunk_count": len(embedded_chunks),
+                    "embedding_model": model_name,
                     "ingestion_job_id": str(job.id),
                 },
             )
             return succeeded_job
 
-        except ExtractionError as exc:
+        except (ExtractionError, ServiceConfigurationError) as exc:
             error_msg = _sanitize_error_message(exc)
             failed_job = self._jobs.mark_failed(
                 job.id,
@@ -249,7 +288,7 @@ class IngestionWorker:
 
 
 def build_default_worker(settings: Settings | None = None) -> IngestionWorker:
-    """Construct an IngestionWorker wired to Supabase service-role clients."""
+    """Construct an IngestionWorker wired to Supabase and Voyage AI services."""
     cfg = settings or get_settings()
     client = build_service_role_client(cfg)
     return IngestionWorker(
@@ -259,6 +298,7 @@ def build_default_worker(settings: Settings | None = None) -> IngestionWorker:
         jobs_repo=SupabaseIngestionJobRepository(client),
         storage=SupabaseStorageService(client, cfg.SUPABASE_STORAGE_BUCKET),
         audit=AuditService(SupabaseAuditLogRepository(client)),
+        embedding_service=VoyageEmbeddingService(cfg),
     )
 
 
