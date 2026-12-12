@@ -2,21 +2,20 @@
 
 from fastapi import FastAPI
 
-APP_TITLE = "Pharma Document Intelligence API"
-APP_DESCRIPTION = "Cloud-based AI document intelligence platform"
-APP_VERSION = "1.0.0"
+from app.core.config import settings
 
 app = FastAPI(
-    title=APP_TITLE,
-    description=APP_DESCRIPTION,
-    version=APP_VERSION,
+    title=settings.APP_NAME,
+    description=settings.APP_DESCRIPTION,
+    version=settings.APP_VERSION,
+    debug=settings.DEBUG,
 )
 
 
 @app.get("/", summary="Root welcome endpoint")
 def read_root() -> dict[str, str]:
     """Return a welcome message for the API root."""
-    return {"message": f"Welcome to the {APP_TITLE}"}
+    return {"message": f"Welcome to the {settings.APP_NAME}"}
 
 
 @app.get("/health", summary="Health check endpoint")
@@ -24,6 +23,6 @@ def health_check() -> dict[str, str]:
     """Return service health status, name, and version."""
     return {
         "status": "healthy",
-        "service": APP_TITLE,
-        "version": APP_VERSION,
+        "service": settings.APP_NAME,
+        "version": settings.APP_VERSION,
     }
