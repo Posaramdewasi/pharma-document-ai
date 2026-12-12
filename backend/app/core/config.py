@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Annotated, Literal
 from urllib.parse import urlparse
 
-from pydantic import Field, SecretStr, field_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 BACKEND_DIR = Path(__file__).resolve().parents[2]
@@ -58,6 +58,32 @@ class Settings(BaseSettings):
     SUPABASE_URL: str | None = None
     SUPABASE_ANON_KEY: SecretStr | None = Field(default=None, repr=False)
     SUPABASE_SERVICE_ROLE_KEY: SecretStr | None = Field(default=None, repr=False)
+    SUPABASE_JWT_SECRET: SecretStr | None = Field(default=None, repr=False)
+    SUPABASE_JWT_AUDIENCE: str = Field(default="authenticated", min_length=1)
+    JWKS_TIMEOUT_SECONDS: float = Field(default=5.0, ge=0.5, le=30.0)
+    JWKS_CACHE_TTL_SECONDS: int = Field(default=300, ge=30, le=3600)
+    SUPABASE_STORAGE_BUCKET: str = Field(default="pharma-documents", min_length=1)
+    SUPABASE_SIGNED_URL_EXPIRES_SECONDS: int = Field(default=300, ge=30, le=3600)
+
+    # Document ingestion & chunking settings
+    MAX_UPLOAD_SIZE_BYTES: int = Field(default=25 * 1024 * 1024, ge=1024, le=100 * 1024 * 1024)
+    DOCX_MAX_UNCOMPRESSED_BYTES: int = Field(
+        default=50 * 1024 * 1024, ge=1024, le=500 * 1024 * 1024
+    )
+    DOCX_MAX_MEMBER_UNCOMPRESSED_BYTES: int = Field(
+        default=20 * 1024 * 1024, ge=1024, le=200 * 1024 * 1024
+    )
+    DOCX_MAX_COMPRESSION_RATIO: float = Field(default=100.0, ge=1.0, le=1000.0)
+    DOCX_MAX_ARCHIVE_ENTRIES: int = Field(default=2000, ge=10, le=50000)
+    CHUNK_SIZE_CHARS: int = Field(default=1500, ge=200, le=8000)
+    CHUNK_OVERLAP_CHARS: int = Field(default=200, ge=0, le=2000)
+    CHUNK_INSERT_BATCH_SIZE: int = Field(default=500, ge=50, le=5000)
+
+    # Background worker retry & concurrency settings
+    INGESTION_MAX_ATTEMPTS: int = Field(default=3, ge=1, le=10)
+    INGESTION_BASE_RETRY_SECONDS: int = Field(default=30, ge=5, le=3600)
+    INGESTION_STALE_PROCESSING_SECONDS: int = Field(default=600, ge=60, le=86400)
+    INGESTION_POLL_INTERVAL_SECONDS: float = Field(default=5.0, ge=0.5, le=300.0)
 
     @field_validator("CORS_ORIGINS", mode="before")
     @classmethod
@@ -103,13 +129,23 @@ class Settings(BaseSettings):
             raise ValueError("SUPABASE_URL must be a URL string.")
         return _validate_http_url(normalized.strip(), "SUPABASE_URL", allow_path=False)
 
-    @field_validator("SUPABASE_ANON_KEY", "SUPABASE_SERVICE_ROLE_KEY", mode="before")
+    @field_validator(
+        "SUPABASE_ANON_KEY",
+        "SUPABASE_SERVICE_ROLE_KEY",
+        "SUPABASE_JWT_SECRET",
+        mode="before",
+    )
     @classmethod
     def normalize_empty_secret(cls, value: object) -> object:
         """Convert empty or whitespace-only secret strings to None before wrapping."""
         return _empty_to_none(value)
 
-    @field_validator("SUPABASE_ANON_KEY", "SUPABASE_SERVICE_ROLE_KEY", mode="after")
+    @field_validator(
+        "SUPABASE_ANON_KEY",
+        "SUPABASE_SERVICE_ROLE_KEY",
+        "SUPABASE_JWT_SECRET",
+        mode="after",
+    )
     @classmethod
     def validate_secret_key(cls, value: SecretStr | None, info) -> SecretStr | None:
         """Reject secret keys containing whitespace without exposing values in errors."""
@@ -118,6 +154,13 @@ class Settings(BaseSettings):
         if any(ch.isspace() for ch in value.get_secret_value()):
             raise ValueError(f"{info.field_name} must not contain whitespace characters.")
         return value
+
+    @model_validator(mode="after")
+    def validate_chunk_overlap(self) -> "Settings":
+        """Ensure chunk overlap is strictly smaller than chunk size."""
+        if self.CHUNK_OVERLAP_CHARS >= self.CHUNK_SIZE_CHARS:
+            raise ValueError("CHUNK_OVERLAP_CHARS must be smaller than CHUNK_SIZE_CHARS.")
+        return self
 
 
 @lru_cache

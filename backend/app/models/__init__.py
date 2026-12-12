@@ -1,0 +1,1 @@
+"""Domain models and lifecycle enums aligned with database migrations."""
