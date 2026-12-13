@@ -20,6 +20,11 @@ import {
   type SignupResult,
   UNPROVISIONED_PROVISIONING_NOTICE,
 } from './authContextStore';
+import {
+  createProfileSyncCoordinator,
+  formatLoginProfileError,
+  type ProfileSyncCoordinator,
+} from './profileSync';
 
 interface AuthProviderProps {
   readonly children: ReactNode;
@@ -44,130 +49,108 @@ export function AuthProvider({ children }: AuthProviderProps) {
   const [session, setSession] = useState<Session | null>(null);
   const [profile, setProfile] = useState<UserProfileResponse | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(initialConfigError);
-  const activeSyncId = useRef(0);
+  const mountedRef = useRef(true);
+  const coordinatorRef = useRef<ProfileSyncCoordinator | null>(null);
 
-  const syncProfileForSession = useCallback(
-    async (nextSession: Session | null): Promise<AuthStatus> => {
-      const syncId = ++activeSyncId.current;
-      if (!nextSession) {
-        setSession(null);
-        setProfile(null);
-        setErrorMessage(null);
-        setStatus('unauthenticated');
-        return 'unauthenticated';
-      }
-
-      setSession(nextSession);
-      setErrorMessage(null);
-
-      try {
-        const fetchedProfile = await fetchCurrentUserProfile(nextSession.access_token);
-        if (syncId !== activeSyncId.current) {
-          return 'loading';
-        }
-        setProfile(fetchedProfile);
-        setStatus('authenticated');
-        return 'authenticated';
-      } catch (err) {
-        if (syncId !== activeSyncId.current) {
-          return 'loading';
-        }
-        const apiError = normalizeApiError(err);
-        setProfile(null);
-
-        if (apiError.isUnprovisionedProfile) {
-          setErrorMessage(UNPROVISIONED_PROVISIONING_NOTICE);
-          setStatus('unprovisioned');
-          return 'unprovisioned';
-        }
-
-        if (apiError.isAuthError) {
-          setSession(null);
-          setErrorMessage(apiError.message);
-          setStatus('unauthenticated');
-          return 'unauthenticated';
-        }
-
-        setErrorMessage(apiError.message);
-        setStatus('profile_error');
-        return 'profile_error';
-      }
-    },
-    [],
-  );
+  const getCoordinator = useCallback((): ProfileSyncCoordinator => {
+    if (coordinatorRef.current === null) {
+      coordinatorRef.current = createProfileSyncCoordinator({
+        fetchProfile: (accessToken) => fetchCurrentUserProfile(accessToken),
+        normalizeError: normalizeApiError,
+        onStateChange: (nextState) => {
+          if (!mountedRef.current) {
+            return;
+          }
+          setSession(nextState.session as Session | null);
+          setProfile(nextState.profile);
+          setErrorMessage(nextState.errorMessage);
+          setStatus(nextState.status);
+        },
+        onSessionOnlyUpdate: (nextSession) => {
+          if (!mountedRef.current) {
+            return;
+          }
+          setSession(nextSession as Session);
+        },
+      });
+    }
+    return coordinatorRef.current;
+  }, []);
 
   useEffect(() => {
+    mountedRef.current = true;
     if (initialConfigError) {
-      return;
+      return () => {
+        mountedRef.current = false;
+      };
     }
 
     const supabase = getSupabaseClient();
-    let mounted = true;
+    const coordinator = getCoordinator();
 
     setAuthExpiredHandler(() => {
-      if (!mounted) {
+      if (!mountedRef.current) {
         return;
       }
+      coordinator.invalidate('unauthenticated', 'Your session expired. Please sign in again.');
       void supabase.auth.signOut().catch(() => undefined);
-      setSession(null);
-      setProfile(null);
-      setErrorMessage('Your session expired. Please sign in again.');
-      setStatus('unauthenticated');
     });
 
     void supabase.auth
       .getSession()
       .then(({ data, error }) => {
-        if (!mounted) {
+        if (!mountedRef.current) {
           return;
         }
         if (error) {
-          setErrorMessage(error.message);
-          setStatus('unauthenticated');
+          coordinator.invalidate('unauthenticated', error.message);
           return;
         }
-        void syncProfileForSession(data.session);
+        void coordinator.syncSession(data.session, { skipIfAlreadyLoaded: true });
       })
       .catch(() => {
-        if (mounted) {
-          setErrorMessage('Unable to initialize authentication session.');
-          setStatus('unauthenticated');
+        if (mountedRef.current) {
+          coordinator.invalidate(
+            'unauthenticated',
+            'Unable to initialize authentication session.',
+          );
         }
       });
 
     const { data: authListener } = supabase.auth.onAuthStateChange(
       (event, nextSession) => {
-        if (!mounted) {
+        if (!mountedRef.current) {
           return;
         }
         if (event === 'SIGNED_OUT' || !nextSession) {
-          activeSyncId.current += 1;
-          setSession(null);
-          setProfile(null);
-          setErrorMessage(null);
-          setStatus('unauthenticated');
+          coordinator.invalidate('unauthenticated', null);
           return;
         }
         if (event === 'TOKEN_REFRESHED') {
-          setSession(nextSession);
+          coordinator.updateSessionOnly(nextSession);
           return;
         }
-        if (event === 'SIGNED_IN' || event === 'USER_UPDATED') {
-          void syncProfileForSession(nextSession);
+        if (event === 'SIGNED_IN') {
+          void coordinator.syncSession(nextSession, { skipIfAlreadyLoaded: true });
+          return;
+        }
+        if (event === 'USER_UPDATED') {
+          void coordinator.syncSession(nextSession, { force: true });
         }
       },
     );
 
     return () => {
-      mounted = false;
+      mountedRef.current = false;
       setAuthExpiredHandler(null);
       authListener.subscription.unsubscribe();
     };
-  }, [initialConfigError, syncProfileForSession]);
+  }, [getCoordinator, initialConfigError]);
 
   const login = useCallback(
     async (email: string, password: string): Promise<void> => {
       const supabase = getSupabaseClient();
+      const coordinator = getCoordinator();
       const { data, error } = await supabase.auth.signInWithPassword({
         email: email.trim(),
         password,
@@ -178,12 +161,21 @@ export function AuthProvider({ children }: AuthProviderProps) {
       if (!data.session) {
         throw new Error('Authentication succeeded without an active session.');
       }
-      const nextStatus = await syncProfileForSession(data.session);
-      if (nextStatus === 'profile_error') {
-        throw new Error('Signed in, but unable to load your backend profile.');
+
+      const outcome = await coordinator.syncSession(data.session);
+      if (outcome.status === 'profile_error') {
+        throw new Error(formatLoginProfileError(outcome.errorMessage));
+      }
+      if (outcome.status === 'unauthenticated') {
+        throw new Error(
+          outcome.errorMessage ?? 'Unable to verify your session. Please sign in again.',
+        );
+      }
+      if (outcome.status === 'stale' && !coordinator.isAuthenticated()) {
+        throw new Error('Sign-in was interrupted before profile loading completed.');
       }
     },
-    [syncProfileForSession],
+    [getCoordinator],
   );
 
   const signup = useCallback(
@@ -193,6 +185,7 @@ export function AuthProvider({ children }: AuthProviderProps) {
       fullName?: string,
     ): Promise<SignupResult> => {
       const supabase = getSupabaseClient();
+      const coordinator = getCoordinator();
       const cleanedName = fullName?.trim();
       const { data, error } = await supabase.auth.signUp({
         email: email.trim(),
@@ -204,11 +197,17 @@ export function AuthProvider({ children }: AuthProviderProps) {
       }
 
       if (data.session) {
-        const nextStatus = await syncProfileForSession(data.session);
-        if (nextStatus === 'authenticated') {
+        const outcome = await coordinator.syncSession(data.session);
+        if (outcome.status === 'authenticated') {
           return {
             outcome: 'authenticated',
             message: 'Account verified and profile ready.',
+          };
+        }
+        if (outcome.status === 'profile_error') {
+          return {
+            outcome: 'unprovisioned',
+            message: formatLoginProfileError(outcome.errorMessage),
           };
         }
         return {
@@ -222,34 +221,33 @@ export function AuthProvider({ children }: AuthProviderProps) {
         message: UNPROVISIONED_PROVISIONING_NOTICE,
       };
     },
-    [syncProfileForSession],
+    [getCoordinator],
   );
 
   const logout = useCallback(async (): Promise<void> => {
     const supabase = getSupabaseClient();
-    activeSyncId.current += 1;
+    const coordinator = getCoordinator();
+    coordinator.invalidate('unauthenticated', null);
     try {
       await supabase.auth.signOut();
     } finally {
-      setSession(null);
-      setProfile(null);
-      setErrorMessage(null);
-      setStatus('unauthenticated');
+      if (mountedRef.current && coordinator.isAuthenticated()) {
+        coordinator.invalidate('unauthenticated', null);
+      }
     }
-  }, []);
+  }, [getCoordinator]);
 
   const refreshProfile = useCallback(async (): Promise<void> => {
     const supabase = getSupabaseClient();
+    const coordinator = getCoordinator();
     setStatus('loading');
     const { data, error } = await supabase.auth.getSession();
     if (error || !data.session) {
-      setSession(null);
-      setProfile(null);
-      setStatus('unauthenticated');
+      coordinator.invalidate('unauthenticated', error?.message ?? null);
       return;
     }
-    await syncProfileForSession(data.session);
-  }, [syncProfileForSession]);
+    await coordinator.syncSession(data.session, { force: true });
+  }, [getCoordinator]);
 
   const value = useMemo<AuthContextValue>(
     () => ({

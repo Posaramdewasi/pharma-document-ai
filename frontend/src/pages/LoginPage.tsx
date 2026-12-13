@@ -41,7 +41,18 @@ export function LoginPage() {
   };
 
   const isConfigError = status === 'config_error';
-  const displayedError = formError ?? (isConfigError ? authError : null);
+  const displayedError =
+    submitting || status === 'authenticated'
+      ? null
+      : formError ??
+        (isConfigError || status === 'profile_error' || status === 'unauthenticated'
+          ? authError
+          : null);
+  const alertTitle = isConfigError
+    ? 'Configuration Error'
+    : !formError && status === 'unauthenticated' && authError
+      ? 'Session Notice'
+      : 'Sign-in Failed';
 
   return (
     <div className="auth-layout">
@@ -61,7 +72,7 @@ export function LoginPage() {
 
         {displayedError ? (
           <ErrorAlert
-            title={isConfigError ? 'Configuration Error' : 'Sign-in Failed'}
+            title={alertTitle}
             message={displayedError}
             onDismiss={formError ? () => setFormError(null) : undefined}
           />

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+import time
 from typing import Any, Protocol
 from uuid import UUID
 
@@ -9,7 +11,12 @@ from supabase import Client
 
 from app.core.exceptions import NotFoundError
 from app.models.domain import UserProfile, UserRole
-from app.repositories.base import parse_optional_datetime, parse_uuid
+from app.repositories.base import (
+    IDEMPOTENT_TRANSPORT_EXCEPTIONS,
+    execute_with_transport_retry,
+    parse_optional_datetime,
+    parse_uuid,
+)
 
 
 class ProfileRepositoryProtocol(Protocol):
@@ -41,17 +48,31 @@ def _row_to_profile(row: dict[str, Any]) -> UserProfile:
 class SupabaseProfileRepository:
     """Supabase PostgREST repository for public.profiles (service-role)."""
 
-    def __init__(self, client: Client) -> None:
+    def __init__(
+        self,
+        client: Client,
+        *,
+        max_transport_retries: int = 2,
+        sleep_fn: Callable[[float], None] = time.sleep,
+    ) -> None:
         self._client = client
+        self._max_transport_retries = max_transport_retries
+        self._sleep_fn = sleep_fn
 
     def get_by_id(self, user_id: UUID) -> UserProfile | None:
         """Fetch a single profile by user ID."""
-        resp = (
-            self._client.table("profiles")
-            .select("id, full_name, role, created_at, updated_at")
-            .eq("id", str(user_id))
-            .limit(1)
-            .execute()
+        resp = execute_with_transport_retry(
+            lambda: (
+                self._client.table("profiles")
+                .select("id, full_name, role, created_at, updated_at")
+                .eq("id", str(user_id))
+                .limit(1)
+                .execute()
+            ),
+            operation_name="profiles.get_by_id",
+            max_retries=self._max_transport_retries,
+            retry_exceptions=IDEMPOTENT_TRANSPORT_EXCEPTIONS,
+            sleep_fn=self._sleep_fn,
         )
         rows = resp.data or []
         if not rows:
@@ -60,21 +81,33 @@ class SupabaseProfileRepository:
 
     def list_all(self) -> list[UserProfile]:
         """List all user profiles (intended for admin endpoints only)."""
-        resp = (
-            self._client.table("profiles")
-            .select("id, full_name, role, created_at, updated_at")
-            .order("created_at", desc=False)
-            .execute()
+        resp = execute_with_transport_retry(
+            lambda: (
+                self._client.table("profiles")
+                .select("id, full_name, role, created_at, updated_at")
+                .order("created_at", desc=False)
+                .execute()
+            ),
+            operation_name="profiles.list_all",
+            max_retries=self._max_transport_retries,
+            retry_exceptions=IDEMPOTENT_TRANSPORT_EXCEPTIONS,
+            sleep_fn=self._sleep_fn,
         )
         return [_row_to_profile(row) for row in (resp.data or [])]
 
     def update_role(self, user_id: UUID, role: UserRole) -> UserProfile:
         """Update a profile's role and return the updated row."""
-        resp = (
-            self._client.table("profiles")
-            .update({"role": role.value})
-            .eq("id", str(user_id))
-            .execute()
+        resp = execute_with_transport_retry(
+            lambda: (
+                self._client.table("profiles")
+                .update({"role": role.value})
+                .eq("id", str(user_id))
+                .execute()
+            ),
+            operation_name="profiles.update_role",
+            max_retries=self._max_transport_retries,
+            retry_exceptions=IDEMPOTENT_TRANSPORT_EXCEPTIONS,
+            sleep_fn=self._sleep_fn,
         )
         rows = resp.data or []
         if not rows:
@@ -83,11 +116,17 @@ class SupabaseProfileRepository:
 
     def count_admins(self) -> int:
         """Return total number of admin profiles."""
-        resp = (
-            self._client.table("profiles")
-            .select("id", count="exact")
-            .eq("role", UserRole.ADMIN.value)
-            .execute()
+        resp = execute_with_transport_retry(
+            lambda: (
+                self._client.table("profiles")
+                .select("id", count="exact")
+                .eq("role", UserRole.ADMIN.value)
+                .execute()
+            ),
+            operation_name="profiles.count_admins",
+            max_retries=self._max_transport_retries,
+            retry_exceptions=IDEMPOTENT_TRANSPORT_EXCEPTIONS,
+            sleep_fn=self._sleep_fn,
         )
         if resp.count is not None:
             return int(resp.count)

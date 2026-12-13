@@ -2,17 +2,9 @@ import { createContext } from 'react';
 import type { Session } from '@supabase/supabase-js';
 
 import type { UserProfileResponse } from '../types/api';
+import { type AuthStatus, UNPROVISIONED_PROVISIONING_NOTICE } from './profileSync';
 
-export const UNPROVISIONED_PROVISIONING_NOTICE =
-  'Your account was created, but application access is pending administrator provisioning. Please contact your administrator.';
-
-export type AuthStatus =
-  | 'loading'
-  | 'config_error'
-  | 'unauthenticated'
-  | 'unprovisioned'
-  | 'profile_error'
-  | 'authenticated';
+export { type AuthStatus, UNPROVISIONED_PROVISIONING_NOTICE };
 
 export interface SignupResult {
   readonly outcome: 'authenticated' | 'unprovisioned' | 'pending_verification';

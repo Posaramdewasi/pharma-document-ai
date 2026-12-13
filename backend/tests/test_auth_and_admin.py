@@ -4,10 +4,12 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 from uuid import uuid4
 
 from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi.testclient import TestClient
+import httpx
 import jwt
 from jwt import PyJWKClientConnectionError, PyJWKClientError
 import pytest
@@ -25,6 +27,7 @@ from app.core.exceptions import AppError, AuthenticationError, ServiceConfigurat
 from app.core.security import SupabaseJWTVerifier
 from app.main import app
 from app.models.domain import UserProfile, UserRole
+from app.repositories.profiles import SupabaseProfileRepository
 from app.services.admin import AdminService
 from app.services.audit import AuditService, sanitize_audit_metadata
 from tests.conftest import InMemoryAuditRepo, InMemoryProfileRepo, make_test_settings
@@ -333,3 +336,106 @@ def test_audit_metadata_sanitization_strips_secrets_and_content() -> None:
         }
     )
     assert cleaned == {"document_id": "abc", "nested": {"safe": 42}}
+
+
+def test_supabase_profile_repo_retries_transient_transport_errors_and_stops_at_limit() -> None:
+    """SupabaseProfileRepository.get_by_id retries transient transport failures within limit."""
+    user_id = uuid4()
+    now_iso = datetime(2026, 12, 13, 7, 0, tzinfo=timezone.utc).isoformat()
+    attempts = 0
+
+    def _build_query():
+        def _execute():
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise httpx.ConnectError("[WinError 10054] socket reset")
+            if attempts == 2:
+                raise httpx.ReadTimeout("Timed out reading profile")
+            return SimpleNamespace(
+                data=[
+                    {
+                        "id": str(user_id),
+                        "full_name": "Alice Pharma",
+                        "role": "employee",
+                        "created_at": now_iso,
+                        "updated_at": now_iso,
+                    }
+                ]
+            )
+
+        chain = SimpleNamespace(
+            select=lambda *_a: chain,
+            eq=lambda *_a: chain,
+            limit=lambda *_a: chain,
+            execute=_execute,
+        )
+        return chain
+
+    mock_client = MagicMock()
+    mock_client.table.side_effect = lambda _name: _build_query()
+    sleeps: list[float] = []
+    repo = SupabaseProfileRepository(mock_client, max_transport_retries=2, sleep_fn=sleeps.append)
+
+    profile = repo.get_by_id(user_id)
+    assert profile is not None
+    assert profile.id == user_id
+    assert profile.role == UserRole.EMPLOYEE
+    assert attempts == 3
+    assert sleeps == [0.5, 1.0]
+
+    # Exhausting max_transport_retries re-raises the transport failure.
+    exhausted_attempts = 0
+
+    def _always_fail_query():
+        def _execute():
+            nonlocal exhausted_attempts
+            exhausted_attempts += 1
+            raise httpx.WriteError("Persistent transport failure")
+
+        chain = SimpleNamespace(
+            select=lambda *_a: chain,
+            eq=lambda *_a: chain,
+            limit=lambda *_a: chain,
+            execute=_execute,
+        )
+        return chain
+
+    mock_client.table.side_effect = lambda _name: _always_fail_query()
+    with pytest.raises(httpx.WriteError):
+        repo.get_by_id(user_id)
+    assert exhausted_attempts == 3
+
+    # Permanent non-transport errors fail immediately without retry; missing rows stay None.
+    perm_attempts = 0
+
+    def _permanent_error_query():
+        def _execute():
+            nonlocal perm_attempts
+            perm_attempts += 1
+            raise ValueError("Simulated SQL/API schema error")
+
+        chain = SimpleNamespace(
+            select=lambda *_a: chain,
+            eq=lambda *_a: chain,
+            limit=lambda *_a: chain,
+            execute=_execute,
+        )
+        return chain
+
+    mock_client.table.side_effect = lambda _name: _permanent_error_query()
+    with pytest.raises(ValueError):
+        repo.get_by_id(user_id)
+    assert perm_attempts == 1
+
+    def _empty_query():
+        chain = SimpleNamespace(
+            select=lambda *_a: chain,
+            eq=lambda *_a: chain,
+            limit=lambda *_a: chain,
+            execute=lambda: SimpleNamespace(data=[]),
+        )
+        return chain
+
+    mock_client.table.side_effect = lambda _name: _empty_query()
+    assert repo.get_by_id(user_id) is None
