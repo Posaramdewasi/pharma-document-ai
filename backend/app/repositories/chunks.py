@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 import json
+import time
 from typing import Any, Protocol
 from uuid import UUID
 
@@ -16,7 +17,13 @@ from app.models.domain import (
     RetrievedChunk,
     UserRole,
 )
-from app.repositories.base import parse_optional_datetime, parse_uuid
+from app.repositories.base import (
+    IDEMPOTENT_TRANSPORT_EXCEPTIONS,
+    PRE_RESPONSE_TRANSPORT_EXCEPTIONS,
+    execute_with_transport_retry,
+    parse_optional_datetime,
+    parse_uuid,
+)
 from app.services.embeddings import validate_embedding_vector
 
 
@@ -115,8 +122,16 @@ def _chunk_to_rpc_dict(chunk: PreparedChunk, expected_dimension: int = 1024) -> 
 class SupabaseDocumentChunkRepository:
     """Supabase PostgREST repository for public.document_chunks (service-role)."""
 
-    def __init__(self, client: Client) -> None:
+    def __init__(
+        self,
+        client: Client,
+        *,
+        max_transport_retries: int = 2,
+        sleep_fn: Callable[[float], None] = time.sleep,
+    ) -> None:
         self._client = client
+        self._max_transport_retries = max_transport_retries
+        self._sleep_fn = sleep_fn
 
     def replace_for_document(
         self, document_id: UUID, chunks: list[PreparedChunk], *, batch_size: int = 500
@@ -126,40 +141,64 @@ class SupabaseDocumentChunkRepository:
             raise ValueError("batch_size must be positive.")
 
         if not chunks:
-            self._client.rpc(
-                "replace_document_chunks",
-                {"p_document_id": str(document_id), "p_chunks": []},
-            ).execute()
+            execute_with_transport_retry(
+                lambda: self._client.rpc(
+                    "replace_document_chunks",
+                    {"p_document_id": str(document_id), "p_chunks": []},
+                ).execute(),
+                operation_name="replace_document_chunks",
+                max_retries=self._max_transport_retries,
+                retry_exceptions=IDEMPOTENT_TRANSPORT_EXCEPTIONS,
+                sleep_fn=self._sleep_fn,
+            )
             return []
 
         first_batch = [_chunk_to_rpc_dict(c) for c in chunks[:batch_size]]
-        resp = self._client.rpc(
-            "replace_document_chunks",
-            {"p_document_id": str(document_id), "p_chunks": first_batch},
-        ).execute()
+        resp = execute_with_transport_retry(
+            lambda: self._client.rpc(
+                "replace_document_chunks",
+                {"p_document_id": str(document_id), "p_chunks": first_batch},
+            ).execute(),
+            operation_name="replace_document_chunks",
+            max_retries=self._max_transport_retries,
+            retry_exceptions=IDEMPOTENT_TRANSPORT_EXCEPTIONS,
+            sleep_fn=self._sleep_fn,
+        )
         inserted: list[DocumentChunkRecord] = [_row_to_chunk(row) for row in (resp.data or [])]
 
         for offset in range(batch_size, len(chunks), batch_size):
             batch = [_chunk_to_rpc_dict(c) for c in chunks[offset : offset + batch_size]]
-            batch_resp = self._client.rpc(
-                "append_document_chunks",
-                {"p_document_id": str(document_id), "p_chunks": batch},
-            ).execute()
+            batch_resp = execute_with_transport_retry(
+                lambda batch_payload=batch: self._client.rpc(
+                    "append_document_chunks",
+                    {"p_document_id": str(document_id), "p_chunks": batch_payload},
+                ).execute(),
+                operation_name="append_document_chunks",
+                max_retries=self._max_transport_retries,
+                retry_exceptions=PRE_RESPONSE_TRANSPORT_EXCEPTIONS,
+                sleep_fn=self._sleep_fn,
+            )
             inserted.extend(_row_to_chunk(row) for row in (batch_resp.data or []))
 
         return inserted
 
     def list_for_document(self, document_id: UUID) -> list[DocumentChunkRecord]:
         """Return ordered chunks for document_id."""
-        resp = (
-            self._client.table("document_chunks")
-            .select(
-                "id, document_id, chunk_index, chunk_text, page_number, "
-                "section, paragraph_start, paragraph_end, embedding_model, created_at"
-            )
-            .eq("document_id", str(document_id))
-            .order("chunk_index", desc=False)
-            .execute()
+        resp = execute_with_transport_retry(
+            lambda: (
+                self._client.table("document_chunks")
+                .select(
+                    "id, document_id, chunk_index, chunk_text, page_number, "
+                    "section, paragraph_start, paragraph_end, embedding_model, created_at"
+                )
+                .eq("document_id", str(document_id))
+                .order("chunk_index", desc=False)
+                .execute()
+            ),
+            operation_name="list_document_chunks",
+            max_retries=self._max_transport_retries,
+            retry_exceptions=IDEMPOTENT_TRANSPORT_EXCEPTIONS,
+            sleep_fn=self._sleep_fn,
         )
         return [_row_to_chunk(row) for row in (resp.data or [])]
 
@@ -184,5 +223,11 @@ class SupabaseDocumentChunkRepository:
             if document_ids
             else None,
         }
-        resp = self._client.rpc("match_document_chunks", params).execute()
+        resp = execute_with_transport_retry(
+            lambda: self._client.rpc("match_document_chunks", params).execute(),
+            operation_name="match_document_chunks",
+            max_retries=self._max_transport_retries,
+            retry_exceptions=IDEMPOTENT_TRANSPORT_EXCEPTIONS,
+            sleep_fn=self._sleep_fn,
+        )
         return [_row_to_retrieved_chunk(row) for row in (resp.data or [])]

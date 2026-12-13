@@ -9,6 +9,7 @@ from unittest.mock import MagicMock
 from uuid import uuid4
 
 import docx
+import httpx
 import pytest
 
 from app.core.exceptions import (
@@ -25,7 +26,9 @@ from app.models.domain import (
     PreparedChunk,
     UserRole,
 )
+from app.repositories.audit_logs import SupabaseAuditLogRepository
 from app.repositories.chunks import SupabaseDocumentChunkRepository
+from app.repositories.documents import SupabaseDocumentRepository
 from app.repositories.ingestion_jobs import SupabaseIngestionJobRepository
 from app.services.audit import AuditService
 from app.services.extraction import DOCX_MIME_TYPE, PDF_MIME_TYPE
@@ -629,3 +632,375 @@ def test_worker_cancels_if_document_archived_during_embedding_persistence_window
     assert res is not None and res.status == IngestionJobStatus.CANCELLED
     assert docs_repo.get_by_id(doc_id).status == DocumentStatus.ARCHIVED
     assert chunks_repo.list_for_document(doc_id) == []
+
+
+def test_chunk_repo_retries_replace_on_write_error_without_duplicating() -> None:
+    """Atomic replace_document_chunks retries transient WriteError and succeeds cleanly."""
+    doc_id = uuid4()
+    vec = unit_vector_1024(2)
+    attempts = 0
+
+    def fake_rpc(fn_name: str, params: dict):
+        nonlocal attempts
+        assert fn_name == "replace_document_chunks"
+
+        def _exec():
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise httpx.WriteError("[WinError 10054] connection reset during write")
+            return SimpleNamespace(
+                data=[
+                    {
+                        "id": str(uuid4()),
+                        "document_id": str(doc_id),
+                        "chunk_index": item["chunk_index"],
+                        "chunk_text": item["chunk_text"],
+                        "page_number": item["page_number"],
+                        "section": item["section"],
+                        "paragraph_start": item["paragraph_start"],
+                        "paragraph_end": item["paragraph_end"],
+                        "embedding_model": item["embedding_model"],
+                    }
+                    for item in params["p_chunks"]
+                ]
+            )
+
+        return SimpleNamespace(execute=_exec)
+
+    mock_client = MagicMock()
+    mock_client.rpc.side_effect = fake_rpc
+    sleeps: list[float] = []
+    repo = SupabaseDocumentChunkRepository(
+        mock_client,
+        max_transport_retries=2,
+        sleep_fn=sleeps.append,
+    )
+
+    saved = repo.replace_for_document(
+        doc_id,
+        [
+            PreparedChunk(
+                chunk_index=0,
+                chunk_text="Validated filtration procedure.",
+                page_number=1,
+                embedding=vec,
+                embedding_model="voyage-4-large",
+            )
+        ],
+    )
+    assert attempts == 2
+    assert sleeps == [0.5]
+    assert len(saved) == 1
+    assert saved[0].chunk_index == 0
+
+
+def test_chunk_repo_does_not_retry_append_after_read_error() -> None:
+    """Non-idempotent append_document_chunks retries WriteError but never ReadError."""
+    doc_id = uuid4()
+    vec = unit_vector_1024(3)
+    chunks = [
+        PreparedChunk(
+            chunk_index=i,
+            chunk_text=f"Chunk {i}",
+            page_number=1,
+            embedding=vec,
+            embedding_model="voyage-4-large",
+        )
+        for i in range(3)
+    ]
+
+    append_attempts = 0
+
+    def fake_rpc(fn_name: str, params: dict):
+        def _exec():
+            nonlocal append_attempts
+            if fn_name == "replace_document_chunks":
+                return SimpleNamespace(
+                    data=[
+                        {
+                            "id": str(uuid4()),
+                            "document_id": str(doc_id),
+                            "chunk_index": item["chunk_index"],
+                            "chunk_text": item["chunk_text"],
+                            "page_number": item["page_number"],
+                            "section": item["section"],
+                            "paragraph_start": item["paragraph_start"],
+                            "paragraph_end": item["paragraph_end"],
+                            "embedding_model": item["embedding_model"],
+                        }
+                        for item in params["p_chunks"]
+                    ]
+                )
+            append_attempts += 1
+            raise httpx.ReadError("Response dropped after server commit")
+
+        return SimpleNamespace(execute=_exec)
+
+    mock_client = MagicMock()
+    mock_client.rpc.side_effect = fake_rpc
+    repo = SupabaseDocumentChunkRepository(mock_client, max_transport_retries=2, sleep_fn=lambda _: None)
+
+    with pytest.raises(httpx.ReadError):
+        repo.replace_for_document(doc_id, chunks, batch_size=2)
+    assert append_attempts == 1
+
+
+def test_document_status_and_job_completion_recover_from_write_and_read_errors() -> None:
+    """Keyed status updates and mark_succeeded recover cleanly from transient transport errors."""
+    doc_id = uuid4()
+    owner_id = uuid4()
+    job_id = uuid4()
+    now_iso = datetime(2026, 12, 12, 17, 0, tzinfo=timezone.utc).isoformat()
+
+    doc_calls = 0
+    job_update_calls = 0
+    claim_calls = 0
+
+    class _FakeTableQuery:
+        def __init__(self, table_name: str) -> None:
+            self.table_name = table_name
+            self.op = "select"
+            self.payload: dict | None = None
+            self.filters: dict[str, str] = {}
+
+        def select(self, *_args):
+            self.op = "select"
+            return self
+
+        def update(self, payload: dict):
+            self.op = "update"
+            self.payload = payload
+            return self
+
+        def insert(self, payload: dict):
+            self.op = "insert"
+            self.payload = payload
+            return self
+
+        def eq(self, key: str, value: str):
+            self.filters[key] = value
+            return self
+
+        def limit(self, *_args):
+            return self
+
+        def execute(self):
+            nonlocal doc_calls, job_update_calls, claim_calls
+            if self.table_name == "documents":
+                doc_calls += 1
+                if doc_calls == 1:
+                    raise httpx.ConnectError("[WinError 10054] forcible close")
+                return SimpleNamespace(
+                    data=[
+                        {
+                            "id": str(doc_id),
+                            "owner_id": str(owner_id),
+                            "title": "SOP",
+                            "original_filename": "sop.pdf",
+                            "storage_path": f"{owner_id}/{doc_id}/sop.pdf",
+                            "mime_type": PDF_MIME_TYPE,
+                            "file_size": 1234,
+                            "status": "ready",
+                            "created_at": now_iso,
+                            "updated_at": now_iso,
+                        }
+                    ]
+                )
+            if self.table_name == "ingestion_jobs":
+                if self.op == "update" and self.payload and self.payload.get("status") == "processing":
+                    claim_calls += 1
+                    if claim_calls == 1:
+                        raise httpx.WriteError("[WinError 10054] write error while claiming")
+                    return SimpleNamespace(
+                        data=[
+                            {
+                                "id": str(job_id),
+                                "document_id": str(doc_id),
+                                "status": "processing",
+                                "attempts": 2,
+                                "error_message": None,
+                                "next_retry_at": None,
+                                "created_at": now_iso,
+                                "updated_at": now_iso,
+                            }
+                        ]
+                    )
+                if self.op == "update":
+                    job_update_calls += 1
+                    if job_update_calls == 1:
+                        raise httpx.ReadError("Socket closed waiting for response after commit")
+                    return SimpleNamespace(data=[])
+                return SimpleNamespace(
+                    data=[
+                        {
+                            "id": str(job_id),
+                            "document_id": str(doc_id),
+                            "status": "succeeded",
+                            "attempts": 1,
+                            "error_message": None,
+                            "next_retry_at": None,
+                            "created_at": now_iso,
+                            "updated_at": now_iso,
+                        }
+                    ]
+                )
+            raise AssertionError(f"Unexpected table {self.table_name}")
+
+    mock_client = MagicMock()
+    mock_client.table.side_effect = _FakeTableQuery
+
+    doc_repo = SupabaseDocumentRepository(mock_client, max_transport_retries=2, sleep_fn=lambda _: None)
+    updated_doc = doc_repo.update_status(doc_id, DocumentStatus.READY)
+    assert doc_calls == 2
+    assert updated_doc.status == DocumentStatus.READY
+
+    job_repo = SupabaseIngestionJobRepository(mock_client, max_transport_retries=1, sleep_fn=lambda _: None)
+    prior_failed = IngestionJobRecord(
+        id=job_id,
+        document_id=doc_id,
+        status=IngestionJobStatus.FAILED,
+        attempts=1,
+        error_message="Ingestion error (WriteError).",
+        next_retry_at=datetime(2026, 12, 12, 17, 0, tzinfo=timezone.utc),
+        created_at=datetime(2026, 12, 12, 16, 50, tzinfo=timezone.utc),
+        updated_at=datetime(2026, 12, 12, 16, 55, tzinfo=timezone.utc),
+    )
+    claimed = job_repo.try_claim_job(prior_failed)
+    assert claim_calls == 2
+    assert claimed is not None and claimed.status == IngestionJobStatus.PROCESSING
+    assert claimed.attempts == 2
+
+    succeeded = job_repo.mark_succeeded(job_id)
+    assert job_update_calls == 2
+    assert succeeded.status == IngestionJobStatus.SUCCEEDED
+    assert succeeded.id == job_id
+
+
+def test_audit_repo_retries_write_error_but_not_read_error() -> None:
+    """Audit append retries pre-response WriteError without risking duplicate audit inserts."""
+    from app.models.domain import AuditLogEntry
+
+    attempts = 0
+
+    def _table(_name: str):
+        def _insert(_payload: dict):
+            def _exec():
+                nonlocal attempts
+                attempts += 1
+                if attempts == 1:
+                    raise httpx.WriteError("Write dropped before send")
+                return SimpleNamespace(data=[{"id": str(uuid4())}])
+
+            return SimpleNamespace(execute=_exec)
+
+        return SimpleNamespace(insert=_insert)
+
+    mock_client = MagicMock()
+    mock_client.table.side_effect = _table
+    repo = SupabaseAuditLogRepository(mock_client, max_transport_retries=2, sleep_fn=lambda _: None)
+    repo.append(
+        AuditLogEntry(
+            actor_id=None,
+            action="document.status_changed",
+            resource_type="document",
+            resource_id=uuid4(),
+            metadata={"new_status": "ready"},
+        )
+    )
+    assert attempts == 2
+
+    read_err_attempts = 0
+
+    def _table_read_err(_name: str):
+        def _insert(_payload: dict):
+            def _exec():
+                nonlocal read_err_attempts
+                read_err_attempts += 1
+                raise httpx.ReadError("Response dropped after insert")
+
+            return SimpleNamespace(execute=_exec)
+
+        return SimpleNamespace(insert=_insert)
+
+    mock_client.table.side_effect = _table_read_err
+    with pytest.raises(httpx.ReadError):
+        repo.append(
+            AuditLogEntry(
+                actor_id=None,
+                action="document.status_changed",
+                resource_type="document",
+                resource_id=uuid4(),
+                metadata={"new_status": "ready"},
+            )
+        )
+    assert read_err_attempts == 1
+
+
+def test_worker_completes_when_transient_write_error_recovers_during_chunk_persist() -> None:
+    """Worker completes single run_once cleanly if chunk repo recovers from WriteError."""
+    docs_repo = InMemoryDocumentRepo()
+    inner_chunks = InMemoryChunkRepo(documents_repo=docs_repo)
+    jobs_repo = InMemoryJobRepo()
+    storage = InMemoryStorage()
+    audit_repo = InMemoryAuditRepo()
+
+    doc_id = uuid4()
+    owner_id = uuid4()
+    path = f"{owner_id}/{doc_id}/sop.docx"
+    storage.upload(path, _valid_docx_bytes(), DOCX_MIME_TYPE)
+    docs_repo.create(
+        document_id=doc_id,
+        owner_id=owner_id,
+        title="Transient Write Recovery SOP",
+        original_filename="sop.docx",
+        storage_path=path,
+        mime_type=DOCX_MIME_TYPE,
+        file_size=len(storage.objects[path][0]),
+    )
+    jobs_repo.create_queued(doc_id)
+
+    from app.repositories.base import IDEMPOTENT_TRANSPORT_EXCEPTIONS, execute_with_transport_retry
+
+    class _FlakyThenHealthyChunkRepo:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def replace_for_document(self, document_id, chunks, *, batch_size=500):
+            def _op():
+                self.calls += 1
+                if self.calls == 1:
+                    raise httpx.WriteError("[WinError 10054] socket reset")
+                return inner_chunks.replace_for_document(document_id, chunks, batch_size=batch_size)
+
+            return execute_with_transport_retry(
+                _op,
+                operation_name="replace_document_chunks",
+                max_retries=2,
+                retry_exceptions=IDEMPOTENT_TRANSPORT_EXCEPTIONS,
+                sleep_fn=lambda _: None,
+            )
+
+        def list_for_document(self, document_id):
+            return inner_chunks.list_for_document(document_id)
+
+        def match_authorized(self, **kwargs):
+            return inner_chunks.match_authorized(**kwargs)
+
+    flaky_chunks = _FlakyThenHealthyChunkRepo()
+    worker = IngestionWorker(
+        settings=make_test_settings(),
+        documents_repo=docs_repo,
+        chunks_repo=flaky_chunks,
+        jobs_repo=jobs_repo,
+        storage=storage,
+        audit=AuditService(audit_repo),
+        embedding_service=FakeEmbeddingService(),
+    )
+
+    result = worker.run_once()
+    assert flaky_chunks.calls == 2
+    assert result is not None and result.status == IngestionJobStatus.SUCCEEDED
+    assert result.attempts == 1
+    assert docs_repo.get_by_id(doc_id).status == DocumentStatus.READY
+    assert len(inner_chunks.list_for_document(doc_id)) >= 1

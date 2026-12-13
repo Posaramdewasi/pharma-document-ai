@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+import time
 from typing import Any, Protocol
 from uuid import UUID
 
@@ -9,7 +11,12 @@ from supabase import Client
 
 from app.core.exceptions import ConflictError, NotFoundError
 from app.models.domain import DocumentRecord, DocumentStatus
-from app.repositories.base import parse_datetime, parse_uuid
+from app.repositories.base import (
+    IDEMPOTENT_TRANSPORT_EXCEPTIONS,
+    execute_with_transport_retry,
+    parse_datetime,
+    parse_uuid,
+)
 
 
 class DocumentRepositoryProtocol(Protocol):
@@ -67,8 +74,16 @@ def _row_to_document(row: dict[str, Any]) -> DocumentRecord:
 class SupabaseDocumentRepository:
     """Supabase PostgREST repository for public.documents (service-role)."""
 
-    def __init__(self, client: Client) -> None:
+    def __init__(
+        self,
+        client: Client,
+        *,
+        max_transport_retries: int = 2,
+        sleep_fn: Callable[[float], None] = time.sleep,
+    ) -> None:
         self._client = client
+        self._max_transport_retries = max_transport_retries
+        self._sleep_fn = sleep_fn
 
     def create(
         self,
@@ -103,23 +118,35 @@ class SupabaseDocumentRepository:
 
     def get_by_id(self, document_id: UUID) -> DocumentRecord | None:
         """Fetch a single document by ID."""
-        resp = (
-            self._client.table("documents")
-            .select("*")
-            .eq("id", str(document_id))
-            .limit(1)
-            .execute()
+        resp = execute_with_transport_retry(
+            lambda: (
+                self._client.table("documents")
+                .select("*")
+                .eq("id", str(document_id))
+                .limit(1)
+                .execute()
+            ),
+            operation_name="documents.get_by_id",
+            max_retries=self._max_transport_retries,
+            retry_exceptions=IDEMPOTENT_TRANSPORT_EXCEPTIONS,
+            sleep_fn=self._sleep_fn,
         )
         rows = resp.data or []
         return _row_to_document(rows[0]) if rows else None
 
     def list_all(self) -> list[DocumentRecord]:
         """List all documents ordered by created_at DESC."""
-        resp = (
-            self._client.table("documents")
-            .select("*")
-            .order("created_at", desc=True)
-            .execute()
+        resp = execute_with_transport_retry(
+            lambda: (
+                self._client.table("documents")
+                .select("*")
+                .order("created_at", desc=True)
+                .execute()
+            ),
+            operation_name="documents.list_all",
+            max_retries=self._max_transport_retries,
+            retry_exceptions=IDEMPOTENT_TRANSPORT_EXCEPTIONS,
+            sleep_fn=self._sleep_fn,
         )
         return [_row_to_document(row) for row in (resp.data or [])]
 
@@ -127,22 +154,37 @@ class SupabaseDocumentRepository:
         self, user_id: UUID, shared_document_ids: list[UUID]
     ) -> list[DocumentRecord]:
         """List documents owned by user_id or explicitly shared via shared_document_ids."""
-        query = self._client.table("documents").select("*")
-        if shared_document_ids:
-            shared_csv = ",".join(str(doc_id) for doc_id in shared_document_ids)
-            query = query.or_(f"owner_id.eq.{user_id},id.in.({shared_csv})")
-        else:
-            query = query.eq("owner_id", str(user_id))
-        resp = query.order("created_at", desc=True).execute()
+        def _query():
+            query = self._client.table("documents").select("*")
+            if shared_document_ids:
+                shared_csv = ",".join(str(doc_id) for doc_id in shared_document_ids)
+                query = query.or_(f"owner_id.eq.{user_id},id.in.({shared_csv})")
+            else:
+                query = query.eq("owner_id", str(user_id))
+            return query.order("created_at", desc=True).execute()
+
+        resp = execute_with_transport_retry(
+            _query,
+            operation_name="documents.list_accessible_by_ids",
+            max_retries=self._max_transport_retries,
+            retry_exceptions=IDEMPOTENT_TRANSPORT_EXCEPTIONS,
+            sleep_fn=self._sleep_fn,
+        )
         return [_row_to_document(row) for row in (resp.data or [])]
 
     def update_title(self, document_id: UUID, title: str) -> DocumentRecord:
         """Update document title."""
-        resp = (
-            self._client.table("documents")
-            .update({"title": title})
-            .eq("id", str(document_id))
-            .execute()
+        resp = execute_with_transport_retry(
+            lambda: (
+                self._client.table("documents")
+                .update({"title": title})
+                .eq("id", str(document_id))
+                .execute()
+            ),
+            operation_name="documents.update_title",
+            max_retries=self._max_transport_retries,
+            retry_exceptions=IDEMPOTENT_TRANSPORT_EXCEPTIONS,
+            sleep_fn=self._sleep_fn,
         )
         rows = resp.data or []
         if not rows:
@@ -151,11 +193,17 @@ class SupabaseDocumentRepository:
 
     def update_status(self, document_id: UUID, status: DocumentStatus) -> DocumentRecord:
         """Update document lifecycle status."""
-        resp = (
-            self._client.table("documents")
-            .update({"status": status.value})
-            .eq("id", str(document_id))
-            .execute()
+        resp = execute_with_transport_retry(
+            lambda: (
+                self._client.table("documents")
+                .update({"status": status.value})
+                .eq("id", str(document_id))
+                .execute()
+            ),
+            operation_name="documents.update_status",
+            max_retries=self._max_transport_retries,
+            retry_exceptions=IDEMPOTENT_TRANSPORT_EXCEPTIONS,
+            sleep_fn=self._sleep_fn,
         )
         rows = resp.data or []
         if not rows:

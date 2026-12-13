@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import datetime, timezone
+import time
 from typing import Any, Protocol
 from uuid import UUID
 
@@ -10,7 +12,14 @@ from supabase import Client
 
 from app.core.exceptions import ConflictError, InvalidStateTransitionError, NotFoundError
 from app.models.domain import IngestionJobRecord, IngestionJobStatus
-from app.repositories.base import parse_datetime, parse_optional_datetime, parse_uuid
+from app.repositories.base import (
+    IDEMPOTENT_TRANSPORT_EXCEPTIONS,
+    PRE_RESPONSE_TRANSPORT_EXCEPTIONS,
+    execute_with_transport_retry,
+    parse_datetime,
+    parse_optional_datetime,
+    parse_uuid,
+)
 
 
 class IngestionJobRepositoryProtocol(Protocol):
@@ -71,8 +80,16 @@ def _row_to_job(row: dict[str, Any]) -> IngestionJobRecord:
 class SupabaseIngestionJobRepository:
     """Supabase PostgREST repository for public.ingestion_jobs (service-role)."""
 
-    def __init__(self, client: Client) -> None:
+    def __init__(
+        self,
+        client: Client,
+        *,
+        max_transport_retries: int = 2,
+        sleep_fn: Callable[[float], None] = time.sleep,
+    ) -> None:
         self._client = client
+        self._max_transport_retries = max_transport_retries
+        self._sleep_fn = sleep_fn
 
     def create_queued(self, document_id: UUID) -> IngestionJobRecord:
         """Create a queued job; protected by uq_ingestion_jobs_active_document."""
@@ -118,29 +135,41 @@ class SupabaseIngestionJobRepository:
 
     def get_latest_for_document(self, document_id: UUID) -> IngestionJobRecord | None:
         """Return latest ingestion job for a document."""
-        resp = (
-            self._client.table("ingestion_jobs")
-            .select("*")
-            .eq("document_id", str(document_id))
-            .order("created_at", desc=True)
-            .limit(1)
-            .execute()
+        resp = execute_with_transport_retry(
+            lambda: (
+                self._client.table("ingestion_jobs")
+                .select("*")
+                .eq("document_id", str(document_id))
+                .order("created_at", desc=True)
+                .limit(1)
+                .execute()
+            ),
+            operation_name="ingestion_jobs.get_latest_for_document",
+            max_retries=self._max_transport_retries,
+            retry_exceptions=IDEMPOTENT_TRANSPORT_EXCEPTIONS,
+            sleep_fn=self._sleep_fn,
         )
         rows = resp.data or []
         return _row_to_job(rows[0]) if rows else None
 
     def get_active_for_document(self, document_id: UUID) -> IngestionJobRecord | None:
         """Return active queued/processing job if one exists."""
-        resp = (
-            self._client.table("ingestion_jobs")
-            .select("*")
-            .eq("document_id", str(document_id))
-            .in_(
-                "status",
-                [IngestionJobStatus.QUEUED.value, IngestionJobStatus.PROCESSING.value],
-            )
-            .limit(1)
-            .execute()
+        resp = execute_with_transport_retry(
+            lambda: (
+                self._client.table("ingestion_jobs")
+                .select("*")
+                .eq("document_id", str(document_id))
+                .in_(
+                    "status",
+                    [IngestionJobStatus.QUEUED.value, IngestionJobStatus.PROCESSING.value],
+                )
+                .limit(1)
+                .execute()
+            ),
+            operation_name="ingestion_jobs.get_active_for_document",
+            max_retries=self._max_transport_retries,
+            retry_exceptions=IDEMPOTENT_TRANSPORT_EXCEPTIONS,
+            sleep_fn=self._sleep_fn,
         )
         rows = resp.data or []
         return _row_to_job(rows[0]) if rows else None
@@ -150,22 +179,34 @@ class SupabaseIngestionJobRepository:
     ) -> list[IngestionJobRecord]:
         """Fetch queued jobs or retry-ready failed jobs with non-null next_retry_at <= now."""
         now_iso = now.astimezone(timezone.utc).isoformat()
-        queued_resp = (
-            self._client.table("ingestion_jobs")
-            .select("*")
-            .eq("status", IngestionJobStatus.QUEUED.value)
-            .order("created_at", desc=False)
-            .limit(limit)
-            .execute()
+        queued_resp = execute_with_transport_retry(
+            lambda: (
+                self._client.table("ingestion_jobs")
+                .select("*")
+                .eq("status", IngestionJobStatus.QUEUED.value)
+                .order("created_at", desc=False)
+                .limit(limit)
+                .execute()
+            ),
+            operation_name="ingestion_jobs.list_queued_candidates",
+            max_retries=self._max_transport_retries,
+            retry_exceptions=IDEMPOTENT_TRANSPORT_EXCEPTIONS,
+            sleep_fn=self._sleep_fn,
         )
-        retry_resp = (
-            self._client.table("ingestion_jobs")
-            .select("*")
-            .eq("status", IngestionJobStatus.FAILED.value)
-            .lte("next_retry_at", now_iso)
-            .order("next_retry_at", desc=False)
-            .limit(limit)
-            .execute()
+        retry_resp = execute_with_transport_retry(
+            lambda: (
+                self._client.table("ingestion_jobs")
+                .select("*")
+                .eq("status", IngestionJobStatus.FAILED.value)
+                .lte("next_retry_at", now_iso)
+                .order("next_retry_at", desc=False)
+                .limit(limit)
+                .execute()
+            ),
+            operation_name="ingestion_jobs.list_retry_candidates",
+            max_retries=self._max_transport_retries,
+            retry_exceptions=IDEMPOTENT_TRANSPORT_EXCEPTIONS,
+            sleep_fn=self._sleep_fn,
         )
         combined = [_row_to_job(r) for r in (queued_resp.data or [])] + [
             _row_to_job(r) for r in (retry_resp.data or [])
@@ -178,14 +219,20 @@ class SupabaseIngestionJobRepository:
     ) -> list[IngestionJobRecord]:
         """Find processing jobs whose lease expired (updated_at < stale_before)."""
         cutoff_iso = stale_before.astimezone(timezone.utc).isoformat()
-        resp = (
-            self._client.table("ingestion_jobs")
-            .select("*")
-            .eq("status", IngestionJobStatus.PROCESSING.value)
-            .lt("updated_at", cutoff_iso)
-            .order("updated_at", desc=False)
-            .limit(limit)
-            .execute()
+        resp = execute_with_transport_retry(
+            lambda: (
+                self._client.table("ingestion_jobs")
+                .select("*")
+                .eq("status", IngestionJobStatus.PROCESSING.value)
+                .lt("updated_at", cutoff_iso)
+                .order("updated_at", desc=False)
+                .limit(limit)
+                .execute()
+            ),
+            operation_name="ingestion_jobs.list_stale_processing_jobs",
+            max_retries=self._max_transport_retries,
+            retry_exceptions=IDEMPOTENT_TRANSPORT_EXCEPTIONS,
+            sleep_fn=self._sleep_fn,
         )
         return [_row_to_job(row) for row in (resp.data or [])]
 
@@ -194,20 +241,26 @@ class SupabaseIngestionJobRepository:
         if job.status not in {IngestionJobStatus.QUEUED, IngestionJobStatus.FAILED}:
             return None
         try:
-            resp = (
-                self._client.table("ingestion_jobs")
-                .update(
-                    {
-                        "status": IngestionJobStatus.PROCESSING.value,
-                        "attempts": job.attempts + 1,
-                        "error_message": None,
-                        "next_retry_at": None,
-                    }
-                )
-                .eq("id", str(job.id))
-                .eq("status", job.status.value)
-                .eq("attempts", job.attempts)
-                .execute()
+            resp = execute_with_transport_retry(
+                lambda: (
+                    self._client.table("ingestion_jobs")
+                    .update(
+                        {
+                            "status": IngestionJobStatus.PROCESSING.value,
+                            "attempts": job.attempts + 1,
+                            "error_message": None,
+                            "next_retry_at": None,
+                        }
+                    )
+                    .eq("id", str(job.id))
+                    .eq("status", job.status.value)
+                    .eq("attempts", job.attempts)
+                    .execute()
+                ),
+                operation_name="ingestion_jobs.try_claim_job",
+                max_retries=self._max_transport_retries,
+                retry_exceptions=PRE_RESPONSE_TRANSPORT_EXCEPTIONS,
+                sleep_fn=self._sleep_fn,
             )
         except Exception:
             # Includes uq_ingestion_jobs_active_document collisions if another job is active.
@@ -217,23 +270,48 @@ class SupabaseIngestionJobRepository:
 
     def mark_succeeded(self, job_id: UUID) -> IngestionJobRecord:
         """Transition a processing job to succeeded."""
-        resp = (
-            self._client.table("ingestion_jobs")
-            .update(
-                {
-                    "status": IngestionJobStatus.SUCCEEDED.value,
-                    "error_message": None,
-                    "next_retry_at": None,
-                }
-            )
-            .eq("id", str(job_id))
-            .eq("status", IngestionJobStatus.PROCESSING.value)
-            .execute()
+        resp = execute_with_transport_retry(
+            lambda: (
+                self._client.table("ingestion_jobs")
+                .update(
+                    {
+                        "status": IngestionJobStatus.SUCCEEDED.value,
+                        "error_message": None,
+                        "next_retry_at": None,
+                    }
+                )
+                .eq("id", str(job_id))
+                .eq("status", IngestionJobStatus.PROCESSING.value)
+                .execute()
+            ),
+            operation_name="ingestion_jobs.mark_succeeded",
+            max_retries=self._max_transport_retries,
+            retry_exceptions=IDEMPOTENT_TRANSPORT_EXCEPTIONS,
+            sleep_fn=self._sleep_fn,
         )
         rows = resp.data or []
-        if not rows:
-            raise NotFoundError("Active processing job was not found.")
-        return _row_to_job(rows[0])
+        if rows:
+            return _row_to_job(rows[0])
+
+        # Guard against a prior attempt committing before a dropped HTTP response.
+        check_resp = execute_with_transport_retry(
+            lambda: (
+                self._client.table("ingestion_jobs")
+                .select("*")
+                .eq("id", str(job_id))
+                .eq("status", IngestionJobStatus.SUCCEEDED.value)
+                .limit(1)
+                .execute()
+            ),
+            operation_name="ingestion_jobs.verify_succeeded",
+            max_retries=self._max_transport_retries,
+            retry_exceptions=IDEMPOTENT_TRANSPORT_EXCEPTIONS,
+            sleep_fn=self._sleep_fn,
+        )
+        check_rows = check_resp.data or []
+        if check_rows:
+            return _row_to_job(check_rows[0])
+        raise NotFoundError("Active processing job was not found.")
 
     def mark_failed(
         self,
@@ -244,36 +322,48 @@ class SupabaseIngestionJobRepository:
         expected_status: IngestionJobStatus = IngestionJobStatus.PROCESSING,
     ) -> IngestionJobRecord | None:
         """Mark a job failed with sanitized error message and optional retry schedule."""
-        resp = (
-            self._client.table("ingestion_jobs")
-            .update(
-                {
-                    "status": IngestionJobStatus.FAILED.value,
-                    "error_message": error_message,
-                    "next_retry_at": next_retry_at.astimezone(timezone.utc).isoformat()
-                    if next_retry_at is not None
-                    else None,
-                }
-            )
-            .eq("id", str(job_id))
-            .eq("status", expected_status.value)
-            .execute()
+        resp = execute_with_transport_retry(
+            lambda: (
+                self._client.table("ingestion_jobs")
+                .update(
+                    {
+                        "status": IngestionJobStatus.FAILED.value,
+                        "error_message": error_message,
+                        "next_retry_at": next_retry_at.astimezone(timezone.utc).isoformat()
+                        if next_retry_at is not None
+                        else None,
+                    }
+                )
+                .eq("id", str(job_id))
+                .eq("status", expected_status.value)
+                .execute()
+            ),
+            operation_name="ingestion_jobs.mark_failed",
+            max_retries=self._max_transport_retries,
+            retry_exceptions=PRE_RESPONSE_TRANSPORT_EXCEPTIONS,
+            sleep_fn=self._sleep_fn,
         )
         rows = resp.data or []
         return _row_to_job(rows[0]) if rows else None
 
     def mark_cancelled(self, job_id: UUID) -> IngestionJobRecord:
         """Cancel a queued or failed job."""
-        resp = (
-            self._client.table("ingestion_jobs")
-            .update(
-                {
-                    "status": IngestionJobStatus.CANCELLED.value,
-                    "next_retry_at": None,
-                }
-            )
-            .eq("id", str(job_id))
-            .execute()
+        resp = execute_with_transport_retry(
+            lambda: (
+                self._client.table("ingestion_jobs")
+                .update(
+                    {
+                        "status": IngestionJobStatus.CANCELLED.value,
+                        "next_retry_at": None,
+                    }
+                )
+                .eq("id", str(job_id))
+                .execute()
+            ),
+            operation_name="ingestion_jobs.mark_cancelled",
+            max_retries=self._max_transport_retries,
+            retry_exceptions=PRE_RESPONSE_TRANSPORT_EXCEPTIONS,
+            sleep_fn=self._sleep_fn,
         )
         rows = resp.data or []
         if not rows:
