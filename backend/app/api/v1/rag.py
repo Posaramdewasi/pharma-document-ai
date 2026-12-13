@@ -60,6 +60,7 @@ def _to_citation_response(citation: CitationReference) -> CitationResponse:
         chunk_index=citation.chunk_index,
         similarity=citation.similarity,
         excerpt=citation.excerpt,
+        chunk_text=citation.chunk_text,
         page_number=citation.page_number,
         section=citation.section,
         paragraph_start=citation.paragraph_start,

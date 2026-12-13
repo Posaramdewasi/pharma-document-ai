@@ -180,6 +180,7 @@ export interface CitationResponse {
   chunk_index: number;
   similarity: number;
   excerpt: string;
+  chunk_text?: string;
   page_number: number | null;
   section: string | null;
   paragraph_start: number | null;

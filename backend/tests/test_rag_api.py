@@ -701,3 +701,195 @@ def test_rag_request_validation_and_unconfigured_llm_503() -> None:
         assert len(env["convs_repo"].items) == convs_before_503
     finally:
         app.dependency_overrides.clear()
+
+
+def test_rag_excerpt_centers_on_later_supporting_passage_and_exposes_full_chunk() -> None:
+    """Supporting passage after char 240 appears in excerpt and full chunk_text is preserved."""
+    prefix = " ".join(["General background context paragraph about documentation." for _ in range(12)])
+    late_passage = (
+        "Core Sterility Skills Summary: Problem Solving, Analytical Thinking, Client Communication, "
+        "Requirement Analysis, Technical Learning."
+    )
+    full_chunk = f"{prefix}\n\n{late_passage}"
+    assert len(prefix) > 550
+
+    env = _setup_rag_env(
+        llm_answer=(
+            "The listed skills are Problem Solving, Analytical Thinking, "
+            "and Technical Learning [1]."
+        )
+    )
+    try:
+        secret = env["settings"].SUPABASE_JWT_SECRET.get_secret_value()
+        tok_a = {"Authorization": f"Bearer {_token(env['emp_a_id'], secret)}"}
+        tok_b = {"Authorization": f"Bearer {_token(env['emp_b_id'], secret)}"}
+
+        doc_id = _seed_doc_with_chunk(
+            env,
+            owner_id=env["emp_a_id"],
+            title="Competency Matrix PDF",
+            filename="competency.pdf",
+            mime_type=PDF_MIME_TYPE,
+            status=DocumentStatus.READY,
+            chunk_text=full_chunk,
+            page_number=2,
+        )
+
+        res = env["client"].post(
+            "/api/v1/rag/chat",
+            json={"question": "What are the sterility skills?"},
+            headers=tok_a,
+        )
+        assert res.status_code == 200
+        data = res.json()
+        assert data["insufficient_evidence"] is False
+        assert len(data["citations"]) == 1
+
+        cit = data["citations"][0]
+        assert cit["document_id"] == str(doc_id)
+        assert cit["page_number"] == 2
+        assert "Problem Solving" in cit["excerpt"]
+        assert "Technical Learning" in cit["excerpt"]
+        assert len(cit["excerpt"]) <= 560
+        assert cit["chunk_text"] == full_chunk
+
+        # Unauthorized employee B cannot retrieve or expand this chunk.
+        b_res = env["client"].post(
+            "/api/v1/rag/chat",
+            json={"question": "What are the sterility skills?"},
+            headers=tok_b,
+        )
+        assert b_res.status_code == 200
+        assert b_res.json()["insufficient_evidence"] is True
+        assert b_res.json()["citations"] == []
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_rag_excerpt_keeps_480_char_chunk_untruncated() -> None:
+    """Chunks up to 550 chars display completely without losing trailing items after char 240."""
+    intro = " ".join(["Regulatory documentation summary item." for _ in range(8)])
+    trailing_skills = (
+        "Sterility Skills: Problem Solving, Analytical Thinking, Client Communication, "
+        "Requirement Analysis, Project Coordination, Team Collaboration, Adaptability, Technical Learning."
+    )
+    chunk_text = f"{intro} {trailing_skills}"
+    assert 400 < len(chunk_text) <= 550
+
+    env = _setup_rag_env(
+        llm_answer="Listed skills include Problem Solving and Technical Learning [1]."
+    )
+    try:
+        secret = env["settings"].SUPABASE_JWT_SECRET.get_secret_value()
+        tok_a = {"Authorization": f"Bearer {_token(env['emp_a_id'], secret)}"}
+        _seed_doc_with_chunk(
+            env,
+            owner_id=env["emp_a_id"],
+            title="Profile Summary PDF",
+            filename="summary.pdf",
+            mime_type=PDF_MIME_TYPE,
+            status=DocumentStatus.READY,
+            chunk_text=chunk_text,
+            page_number=2,
+        )
+
+        res = env["client"].post(
+            "/api/v1/rag/chat",
+            json={"question": "What is sterility skills"},
+            headers=tok_a,
+        )
+        assert res.status_code == 200
+        cit = res.json()["citations"][0]
+        assert cit["excerpt"] == " ".join(chunk_text.split())
+        assert "Technical Learning" in cit["excerpt"]
+        assert cit["chunk_text"] == chunk_text
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_rag_omitted_or_invalid_citation_markers_fail_closed_without_fabricating_citations() -> None:
+    """Answers without valid [n] markers must not fabricate blanket citations."""
+    env = _setup_rag_env(
+        llm_answer="Unsupported claim without any citation marker."
+    )
+    try:
+        secret = env["settings"].SUPABASE_JWT_SECRET.get_secret_value()
+        tok_a = {"Authorization": f"Bearer {_token(env['emp_a_id'], secret)}"}
+
+        _seed_doc_with_chunk(
+            env,
+            owner_id=env["emp_a_id"],
+            title="USP 788 PDF",
+            filename="usp788.pdf",
+            mime_type=PDF_MIME_TYPE,
+            status=DocumentStatus.READY,
+            chunk_text="USP <788> particulate matter requires light obscuration.",
+            page_number=1,
+        )
+        _seed_doc_with_chunk(
+            env,
+            owner_id=env["emp_a_id"],
+            title="ICH Q1A PDF",
+            filename="ich_q1a.pdf",
+            mime_type=PDF_MIME_TYPE,
+            status=DocumentStatus.READY,
+            chunk_text="USP <788> and ICH Q1A accelerated testing uses 40C/75% RH.",
+            page_number=2,
+        )
+
+        # Case 1: Model omits citation markers -> fail closed, zero citations returned.
+        res1 = env["client"].post(
+            "/api/v1/rag/chat",
+            json={"question": "What are USP <788> requirements?"},
+            headers=tok_a,
+        )
+        assert res1.status_code == 200
+        body1 = res1.json()
+        assert body1["insufficient_evidence"] is True
+        assert body1["citations"] == []
+        assert body1["answer"] == INSUFFICIENT_EVIDENCE_ANSWER
+        assert "Every factual statement" in env["llm"].calls[-1]["system_prompt"]
+
+        # Case 2: Model cites only out-of-range marker [99] -> stripped & fails closed, zero citations.
+        env["llm"].answer = "Pediatric dosing is 50 mg/kg daily [99]."
+        res2 = env["client"].post(
+            "/api/v1/rag/chat",
+            json={"question": "What is the USP <788> pediatric dose?"},
+            headers=tok_a,
+        )
+        assert res2.status_code == 200
+        body2 = res2.json()
+        assert body2["insufficient_evidence"] is True
+        assert body2["citations"] == []
+        assert body2["answer"] == INSUFFICIENT_EVIDENCE_ANSWER
+
+        # Case 3: Model cites only [2] out of 2 retrieved chunks -> ONLY [2] is returned.
+        env["llm"].answer = "ICH Q1A accelerated testing uses 40C/75% RH [2]."
+        res3 = env["client"].post(
+            "/api/v1/rag/chat",
+            json={"question": "What USP <788> / ICH Q1A temperature is specified?"},
+            headers=tok_a,
+        )
+        assert res3.status_code == 200
+        body3 = res3.json()
+        assert body3["insufficient_evidence"] is False
+        assert len(body3["citations"]) == 1
+        assert body3["citations"][0]["citation_number"] == 2
+        assert body3["citations"][0]["page_number"] == 2
+
+        # Case 4: Multiple citations [1] and [2] return both supporting chunks cleanly.
+        env["llm"].answer = (
+            "Light obscuration applies [1], and ICH Q1A accelerated testing uses 40C/75% RH [2]."
+        )
+        res4 = env["client"].post(
+            "/api/v1/rag/chat",
+            json={"question": "Summarize USP <788> and ICH Q1A details."},
+            headers=tok_a,
+        )
+        assert res4.status_code == 200
+        body4 = res4.json()
+        assert body4["insufficient_evidence"] is False
+        assert [c["citation_number"] for c in body4["citations"]] == [1, 2]
+        assert [c["page_number"] for c in body4["citations"]] == [1, 2]
+    finally:
+        app.dependency_overrides.clear()

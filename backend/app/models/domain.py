@@ -206,6 +206,7 @@ class CitationReference:
     chunk_index: int
     similarity: float
     excerpt: str
+    chunk_text: str = ""
     page_number: int | None = None
     section: str | None = None
     paragraph_start: int | None = None

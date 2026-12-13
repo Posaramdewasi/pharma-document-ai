@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import { Link } from 'react-router-dom';
 
 import type { CitationResponse } from '../../types/api';
@@ -39,42 +40,74 @@ function formatCitationLocation(citation: CitationResponse): string {
 }
 
 export function CitationList({ citations }: CitationListProps) {
+  const [expandedKeys, setExpandedKeys] = useState<Record<string, boolean>>({});
+
   if (citations.length === 0) {
     return null;
   }
+
+  const toggleExpanded = (key: string) => {
+    setExpandedKeys((prev) => ({ ...prev, [key]: !prev[key] }));
+  };
 
   return (
     <div className="citations-section" aria-label="Verified source citations">
       <span className="citations-heading">Sources ({citations.length})</span>
       <ul className="citations-list">
-        {citations.map((citation) => (
-          <li key={`${citation.chunk_id}-${citation.citation_number}`} className="citation-card">
-            <div className="citation-header">
-              <div className="citation-title-group">
-                <span className="citation-number">[{citation.citation_number}]</span>
-                <Link
-                  to={`/documents/${citation.document_id}`}
-                  className="citation-doc-link"
-                >
-                  {citation.document_title}
-                </Link>
+        {citations.map((citation) => {
+          const itemKey = `${citation.chunk_id}-${citation.citation_number}`;
+          const fullText = citation.chunk_text?.trim() ?? '';
+          const canExpand =
+            fullText.length > 0 &&
+            (fullText !== citation.excerpt.trim() || citation.excerpt.includes('...'));
+          const isExpanded = Boolean(expandedKeys[itemKey]);
+
+          return (
+            <li key={itemKey} className="citation-card">
+              <div className="citation-header">
+                <div className="citation-title-group">
+                  <span className="citation-number">[{citation.citation_number}]</span>
+                  <Link
+                    to={`/documents/${citation.document_id}`}
+                    className="citation-doc-link"
+                  >
+                    {citation.document_title}
+                  </Link>
+                </div>
+                <span className="citation-similarity" title="Cosine similarity">
+                  {(citation.similarity * 100).toFixed(1)}% match
+                </span>
               </div>
-              <span className="citation-similarity" title="Cosine similarity">
-                {(citation.similarity * 100).toFixed(1)}% match
-              </span>
-            </div>
 
-            <div className="citation-meta-row">
-              <span>{citation.original_filename}</span>
-              <span>·</span>
-              <span>{formatCitationLocation(citation)}</span>
-            </div>
+              <div className="citation-meta-row">
+                <span>{citation.original_filename}</span>
+                <span>·</span>
+                <span>{formatCitationLocation(citation)}</span>
+              </div>
 
-            {citation.excerpt ? (
-              <blockquote className="citation-excerpt">{citation.excerpt}</blockquote>
-            ) : null}
-          </li>
-        ))}
+              {isExpanded && fullText ? (
+                <blockquote className="citation-excerpt citation-full-passage">
+                  {fullText}
+                </blockquote>
+              ) : citation.excerpt ? (
+                <blockquote className="citation-excerpt">{citation.excerpt}</blockquote>
+              ) : null}
+
+              {canExpand ? (
+                <div className="citation-actions">
+                  <button
+                    type="button"
+                    className="citation-toggle-btn"
+                    aria-expanded={isExpanded}
+                    onClick={() => toggleExpanded(itemKey)}
+                  >
+                    {isExpanded ? 'Hide full cited passage' : 'Show full cited passage'}
+                  </button>
+                </div>
+              ) : null}
+            </li>
+          );
+        })}
       </ul>
     </div>
   );
