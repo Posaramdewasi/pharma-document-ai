@@ -302,7 +302,10 @@ class InMemoryChunkRepo:
         return records
 
     def list_for_document(self, document_id: UUID) -> list[DocumentChunkRecord]:
-        return list(self.items.get(document_id, []))
+        return sorted(
+            self.items.get(document_id, []),
+            key=lambda chunk: chunk.chunk_index,
+        )
 
     def match_authorized(
         self,
