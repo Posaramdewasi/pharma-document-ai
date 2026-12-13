@@ -239,3 +239,150 @@ def test_llm_provider_abstraction_unconfigured_and_openai_compatible() -> None:
             temperature=0.0,
         )
     assert "test_llm_secret_999" not in str(exc_info.value)
+
+
+def test_openai_compatible_reasoning_effort_and_empty_reasoning_hardening(caplog) -> None:
+    """Verify reasoning_effort toggle, sanitized metadata logging, and no reasoning leak."""
+    seen_payloads: list[dict] = []
+
+    def normal_handler(request: httpx.Request) -> httpx.Response:
+        seen_payloads.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(
+            200,
+            json={
+                "model": "openai/gpt-oss-120b",
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {
+                            "content": "Summary point [1].",
+                            "reasoning": "INTERNAL_COT_SHOULD_NOT_SURFACE",
+                        },
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 120,
+                    "completion_tokens": 35,
+                    "completion_tokens_details": {"reasoning_tokens": 20},
+                },
+            },
+        )
+
+    base_settings = make_test_settings().model_copy(
+        update={
+            "LLM_PROVIDER": "openai_compatible",
+            "LLM_API_KEY": SecretStr("secret_groq_key_abc"),
+            "LLM_MODEL": "openai/gpt-oss-120b",
+            "LLM_MAX_RETRIES": 0,
+        }
+    )
+
+    # 1. reasoning_effort omitted when unset (standard OpenAI-compatible compatibility).
+    llm_unset = OpenAICompatibleLLMProvider(
+        base_settings,
+        http_client=httpx.Client(transport=httpx.MockTransport(normal_handler)),
+    )
+    res_unset = llm_unset.generate(
+        system_prompt="sys",
+        messages=[{"role": "user", "content": "Summarize document."}],
+        max_tokens=base_settings.LLM_MAX_OUTPUT_TOKENS,
+        temperature=0.0,
+    )
+    assert "reasoning_effort" not in seen_payloads[-1]
+    assert seen_payloads[-1]["max_tokens"] == 2048
+    assert res_unset.answer == "Summary point [1]."
+    assert "INTERNAL_COT_SHOULD_NOT_SURFACE" not in res_unset.answer
+    assert res_unset.prompt_tokens == 120
+    assert res_unset.completion_tokens == 35
+
+    # 2. reasoning_effort sent when configured.
+    low_settings = base_settings.model_copy(update={"LLM_REASONING_EFFORT": "low"})
+    llm_low = OpenAICompatibleLLMProvider(
+        low_settings,
+        http_client=httpx.Client(transport=httpx.MockTransport(normal_handler)),
+    )
+    llm_low.generate(
+        system_prompt="sys",
+        messages=[{"role": "user", "content": "Summarize document."}],
+        max_tokens=low_settings.LLM_MAX_OUTPUT_TOKENS,
+        temperature=0.0,
+    )
+    assert seen_payloads[-1]["reasoning_effort"] == "low"
+
+    # 3. Empty content with populated reasoning + finish_reason=length fails cleanly without leaking.
+    def length_cutoff_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "model": "openai/gpt-oss-120b",
+                "choices": [
+                    {
+                        "finish_reason": "length",
+                        "message": {
+                            "content": "",
+                            "reasoning": "SENSITIVE_CHAIN_OF_THOUGHT_DO_NOT_LEAK",
+                        },
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 900,
+                    "completion_tokens": 700,
+                    "completion_tokens_details": {"reasoning_tokens": 700},
+                },
+            },
+        )
+
+    llm_cutoff = OpenAICompatibleLLMProvider(
+        low_settings,
+        http_client=httpx.Client(transport=httpx.MockTransport(length_cutoff_handler)),
+    )
+    with caplog.at_level(logging.WARNING):
+        with pytest.raises(LLMProviderError, match="output token limit") as exc_info:
+            llm_cutoff.generate(
+                system_prompt="CONFIDENTIAL_SYSTEM_PROMPT",
+                messages=[{"role": "user", "content": "CONFIDENTIAL_CHUNK_TEXT"}],
+                max_tokens=700,
+                temperature=0.0,
+            )
+
+    err_msg = str(exc_info.value)
+    assert "SENSITIVE_CHAIN_OF_THOUGHT_DO_NOT_LEAK" not in err_msg
+    assert "secret_groq_key_abc" not in err_msg
+    assert "CONFIDENTIAL_CHUNK_TEXT" not in caplog.text
+    assert "SENSITIVE_CHAIN_OF_THOUGHT_DO_NOT_LEAK" not in caplog.text
+    assert "secret_groq_key_abc" not in caplog.text
+    assert "finish_reason=length" in caplog.text
+    assert "prompt_tokens=900" in caplog.text
+    assert "completion_tokens=700" in caplog.text
+    assert "reasoning_tokens=700" in caplog.text
+    assert "reasoning_present=True" in caplog.text
+
+    # 4. Null content with non-length finish_reason raises empty-response error without leaking reasoning.
+    def null_content_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {
+                            "content": None,
+                            "reasoning": "HIDDEN_REASONING_TEXT",
+                        },
+                    }
+                ]
+            },
+        )
+
+    llm_null = OpenAICompatibleLLMProvider(
+        low_settings,
+        http_client=httpx.Client(transport=httpx.MockTransport(null_content_handler)),
+    )
+    with pytest.raises(LLMProviderError, match="empty response") as null_exc:
+        llm_null.generate(
+            system_prompt="sys",
+            messages=[{"role": "user", "content": "q"}],
+            max_tokens=2048,
+            temperature=0.0,
+        )
+    assert "HIDDEN_REASONING_TEXT" not in str(null_exc.value)

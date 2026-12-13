@@ -104,7 +104,8 @@ class Settings(BaseSettings):
     LLM_MAX_RETRIES: int = Field(default=1, ge=0, le=5)
     LLM_RETRY_BASE_SECONDS: float = Field(default=1.0, ge=0.1, le=30.0)
     LLM_TEMPERATURE: float = Field(default=0.0, ge=0.0, le=1.0)
-    LLM_MAX_OUTPUT_TOKENS: int = Field(default=700, ge=64, le=4096)
+    LLM_MAX_OUTPUT_TOKENS: int = Field(default=2048, ge=64, le=4096)
+    LLM_REASONING_EFFORT: Literal["low", "medium", "high"] | None = None
 
     # Phase 3: Permission-filtered RAG retrieval defaults
     RAG_TOP_K: int = Field(default=6, ge=1, le=20)
@@ -172,6 +173,15 @@ class Settings(BaseSettings):
         if normalized is None:
             return None
         return str(normalized).strip()
+
+    @field_validator("LLM_REASONING_EFFORT", mode="before")
+    @classmethod
+    def normalize_llm_reasoning_effort(cls, value: object) -> str | None:
+        """Treat empty LLM_REASONING_EFFORT strings as None and normalize casing."""
+        normalized = _empty_to_none(value)
+        if normalized is None:
+            return None
+        return str(normalized).strip().lower()
 
     @field_validator(
         "SUPABASE_ANON_KEY",

@@ -95,3 +95,25 @@ def test_root_and_health_endpoints_and_no_secrets_exposed() -> None:
     for payload in (root_resp.text, health_resp.text, openapi_resp.text):
         assert "SUPABASE_SERVICE_ROLE_KEY" not in payload
         assert "SUPABASE_ANON_KEY" not in payload
+
+
+def test_llm_reasoning_effort_and_output_token_validation() -> None:
+    """Verify default output token budget (2048, max 4096) and optional reasoning_effort."""
+    default_cfg = Settings(_env_file=None)
+    assert default_cfg.LLM_MAX_OUTPUT_TOKENS == 2048
+    assert default_cfg.LLM_REASONING_EFFORT is None
+
+    blank_effort = Settings(_env_file=None, LLM_REASONING_EFFORT="   ")
+    assert blank_effort.LLM_REASONING_EFFORT is None
+
+    for effort in ("low", "medium", "high", "LOW"):
+        cfg = Settings(_env_file=None, LLM_REASONING_EFFORT=effort)
+        assert cfg.LLM_REASONING_EFFORT == effort.lower()
+
+    max_cfg = Settings(_env_file=None, LLM_MAX_OUTPUT_TOKENS=4096)
+    assert max_cfg.LLM_MAX_OUTPUT_TOKENS == 4096
+
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, LLM_REASONING_EFFORT="extreme")
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, LLM_MAX_OUTPUT_TOKENS=4097)

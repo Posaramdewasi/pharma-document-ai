@@ -133,6 +133,8 @@ class OpenAICompatibleLLMProvider:
             "temperature": temperature,
             "max_tokens": max_tokens,
         }
+        if self._settings.LLM_REASONING_EFFORT is not None:
+            payload["reasoning_effort"] = self._settings.LLM_REASONING_EFFORT
 
         max_attempts = self._settings.LLM_MAX_RETRIES + 1
         last_error: LLMProviderError | None = None
@@ -196,6 +198,12 @@ class OpenAICompatibleLLMProvider:
     def _backoff_seconds(self, attempt: int) -> float:
         return min(self._settings.LLM_RETRY_BASE_SECONDS * (2**attempt), 30.0)
 
+    @staticmethod
+    def _parse_optional_int(value: Any) -> int | None:
+        if isinstance(value, bool) or not isinstance(value, int):
+            return None
+        return value
+
     def _parse_response(self, response: httpx.Response) -> LLMGenerationResult:
         try:
             body = response.json()
@@ -206,18 +214,78 @@ class OpenAICompatibleLLMProvider:
         if not isinstance(choices, list) or not choices:
             raise LLMProviderError("Hosted LLM returned no completion choices.")
 
-        message = choices[0].get("message") if isinstance(choices[0], dict) else None
-        content = message.get("content") if isinstance(message, dict) else None
-        if not isinstance(content, str) or not content.strip():
-            raise LLMProviderError("Hosted LLM returned an empty response.")
+        first_choice = choices[0] if isinstance(choices[0], dict) else {}
+        finish_reason_raw = first_choice.get("finish_reason")
+        finish_reason = (
+            finish_reason_raw.strip()[:64]
+            if isinstance(finish_reason_raw, str) and finish_reason_raw.strip()
+            else None
+        )
 
         usage = body.get("usage") if isinstance(body.get("usage"), dict) else {}
+        prompt_tokens = self._parse_optional_int(usage.get("prompt_tokens"))
+        completion_tokens = self._parse_optional_int(usage.get("completion_tokens"))
+        completion_details = (
+            usage.get("completion_tokens_details")
+            if isinstance(usage.get("completion_tokens_details"), dict)
+            else {}
+        )
+        reasoning_tokens = self._parse_optional_int(
+            completion_details.get("reasoning_tokens")
+        )
+
+        raw_model = body.get("model") if isinstance(body, dict) else None
+        model_label = (
+            raw_model.strip()[:120]
+            if isinstance(raw_model, str) and raw_model.strip()
+            else self.model_name
+        )
+
+        message = (
+            first_choice.get("message")
+            if isinstance(first_choice.get("message"), dict)
+            else {}
+        )
+        content = message.get("content")
+        reasoning_present = isinstance(message.get("reasoning"), str) and bool(
+            message.get("reasoning", "").strip()
+        )
+        if not isinstance(content, str) or not content.strip():
+            logger.warning(
+                "Hosted LLM returned empty content (provider=%s, model=%s, "
+                "finish_reason=%s, prompt_tokens=%s, completion_tokens=%s, "
+                "reasoning_tokens=%s, reasoning_present=%s).",
+                self.provider_name,
+                model_label,
+                finish_reason,
+                prompt_tokens,
+                completion_tokens,
+                reasoning_tokens,
+                reasoning_present,
+            )
+            if finish_reason == "length":
+                raise LLMProviderError(
+                    "Hosted LLM reached its output token limit before generating an answer."
+                )
+            raise LLMProviderError("Hosted LLM returned an empty response.")
+
+        logger.debug(
+            "Hosted LLM completion metadata (provider=%s, model=%s, finish_reason=%s, "
+            "prompt_tokens=%s, completion_tokens=%s, reasoning_tokens=%s).",
+            self.provider_name,
+            model_label,
+            finish_reason,
+            prompt_tokens,
+            completion_tokens,
+            reasoning_tokens,
+        )
+
         return LLMGenerationResult(
             answer=content.strip(),
             provider=self.provider_name,
-            model=str(body.get("model") or self.model_name),
-            prompt_tokens=usage.get("prompt_tokens"),
-            completion_tokens=usage.get("completion_tokens"),
+            model=model_label,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
         )
 
 

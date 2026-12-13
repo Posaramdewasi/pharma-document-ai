@@ -1421,3 +1421,125 @@ def test_rag_multi_round_intermediate_reduce_and_topical_summary_guard() -> None
         assert [c["page_number"] for c in data["citations"]] == [1, 2, 3, 4, 5]
     finally:
         app.dependency_overrides.clear()
+
+
+def test_rag_18_chunk_six_batch_hierarchical_summary_with_openai_compatible_provider() -> None:
+    """18-chunk document creates 6 map batches at 6000 chars and succeeds via OpenAICompatibleLLMProvider."""
+    import json
+    import re
+    import httpx
+    from pydantic import SecretStr
+    from app.services.llm import OpenAICompatibleLLMProvider
+
+    env = _setup_rag_env()
+    try:
+        settings = env["settings"].model_copy(
+            update={
+                "RAG_MAX_CONTEXT_CHARS": 6000,
+                "LLM_PROVIDER": "openai_compatible",
+                "LLM_API_KEY": SecretStr("test_groq_key_123"),
+                "LLM_MODEL": "openai/gpt-oss-120b",
+                "LLM_REASONING_EFFORT": "low",
+                "LLM_MAX_RETRIES": 0,
+            }
+        )
+        assert settings.LLM_MAX_OUTPUT_TOKENS == 2048
+
+        requests_seen: list[dict] = []
+
+        def groq_like_handler(request: httpx.Request) -> httpx.Response:
+            payload = json.loads(request.content.decode("utf-8"))
+            requests_seen.append(payload)
+            content = payload["messages"][-1]["content"]
+            excerpts = [int(m) for m in re.findall(r'<excerpt index="(\d+)"', content)]
+            if excerpts:
+                answer = "; ".join(f"Batch point {idx} [{idx}]" for idx in excerpts) + "."
+            else:
+                cited = sorted(
+                    {
+                        int(num)
+                        for grp in re.findall(r'citations="([0-9,]+)"', content)
+                        for num in grp.split(",")
+                        if num
+                    }
+                )
+                answer = "Summary: " + ", ".join(f"Topic {i} [{i}]" for i in cited) + "."
+            return httpx.Response(
+                200,
+                json={
+                    "model": "openai/gpt-oss-120b",
+                    "choices": [
+                        {
+                            "finish_reason": "stop",
+                            "message": {
+                                "content": answer,
+                                "reasoning": "internal reasoning omitted",
+                            },
+                        }
+                    ],
+                    "usage": {
+                        "prompt_tokens": 400,
+                        "completion_tokens": 90,
+                        "completion_tokens_details": {"reasoning_tokens": 25},
+                    },
+                },
+            )
+
+        provider = OpenAICompatibleLLMProvider(
+            settings,
+            http_client=httpx.Client(transport=httpx.MockTransport(groq_like_handler)),
+        )
+        rag_service = RagService(
+            settings=settings,
+            documents_repo=env["docs_repo"],
+            permissions_repo=env["perms_repo"],
+            chunks_repo=env["chunks_repo"],
+            conversations_repo=env["convs_repo"],
+            messages_repo=env["msgs_repo"],
+            embedding_service=env["embedder"],
+            llm_provider=provider,
+            audit=AuditService(env["audit_repo"]),
+        )
+        app.dependency_overrides[get_app_settings] = lambda: settings
+        app.dependency_overrides[get_llm_provider] = lambda: provider
+        app.dependency_overrides[get_rag_service] = lambda: rag_service
+
+        secret = settings.SUPABASE_JWT_SECRET.get_secret_value()
+        tok_a = {"Authorization": f"Bearer {_token(env['emp_a_id'], secret)}"}
+
+        # 18 chunks (~1480 chars each) -> 6 map batches + 1 final synthesis call (7 LLM calls).
+        doc_id = _seed_multi_chunk_doc(
+            env,
+            owner_id=env["emp_a_id"],
+            title="Synthetic Pharma Knowledge Base",
+            filename="pharma_kb.pdf",
+            mime_type=PDF_MIME_TYPE,
+            status=DocumentStatus.READY,
+            chunks=[
+                {
+                    "chunk_index": idx,
+                    "text": f"Page {(idx // 3) + 1} pharmaceutical reference content " + ("note " * 285),
+                    "page_number": (idx // 3) + 1,
+                }
+                for idx in range(18)
+            ],
+        )
+
+        res = env["client"].post(
+            "/api/v1/rag/chat",
+            json={
+                "question": "Please summarize this document in simple language",
+                "document_ids": [str(doc_id)],
+            },
+            headers=tok_a,
+        )
+        assert res.status_code == 200
+        body = res.json()
+        assert body["insufficient_evidence"] is False
+        assert "internal reasoning omitted" not in body["answer"]
+        assert len(requests_seen) == 7  # 6 map batches + 1 final synthesis
+        assert all(req["max_tokens"] == 2048 for req in requests_seen)
+        assert all(req["reasoning_effort"] == "low" for req in requests_seen)
+        assert [c["chunk_index"] for c in body["citations"]] == list(range(18))
+    finally:
+        app.dependency_overrides.clear()
